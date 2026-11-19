@@ -13,7 +13,7 @@ import time
 import unittest
 from datetime import datetime
 from pathlib import Path
-from typing import Iterator
+from typing import Iterator, cast
 from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -401,10 +401,16 @@ class CheckInfrastructureTests(unittest.TestCase):
 
         with patch.object(main.time, "monotonic", side_effect=lambda: clock["now"]):
             with self.assertRaises(HTTPException) as ctx:
-                main._read_body_with_deadline(DripResponse(), deadline=101.5)
+                # DripResponse は requests.Response のダックタイピング代用。
+                main._read_body_with_deadline(
+                    cast(requests.Response, DripResponse()), deadline=101.5
+                )
 
         self.assertEqual(ctx.exception.status_code, 504)
-        self.assertEqual(ctx.exception.detail["code"], "infra_deadline_exceeded")
+        # `_overpass_error()` は detail に dict（code / message）を入れるが、
+        # starlette の型定義は `str | None` なので cast して取り出す。
+        detail = cast(dict[str, object], ctx.exception.detail)
+        self.assertEqual(detail["code"], "infra_deadline_exceeded")
 
     def test_bounded_timeout_uses_remaining_time(self) -> None:
         connect, read = main._bounded_timeout(time.monotonic() + 1.0, 3.5, 9.0)

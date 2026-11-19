@@ -13,3 +13,7 @@ python-dotenv>=1.0,<2.0
 tenacity>=9.0,<10.0
 # 日の出・日の入りの天文計算（astral 3.2 は純 Python・外部通信なし）
 astral>=3.2,<4.0
+# テスト用: `fastapi.testclient`（TestClient）が内部で使う HTTP クライアント。
+# starlette 1.10 以降は httpx2 を優先し、無い場合のみ httpx にフォールバックする
+# （httpx を使うと StarletteDeprecationWarning が出る）。
+httpx2>=2.0,<3.0
