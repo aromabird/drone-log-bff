@@ -53,6 +53,10 @@ class LiveInfrastructureTests(unittest.TestCase):
         self.assertEqual(body["specific_flight_basis"], "legal")
         self.assertEqual(body["category_min"], "IIB")
         self.assertLess(body["elapsed_ms"], 9000)
+        # 建物（30m）の項目は常に返す（旧クライアントは無視できる追加項目）。
+        self.assertIn("nearby_buildings_30m_count", body)
+        self.assertIn("nearest_building_30m_m", body)
+        self.assertIn("buildings_30m_unknown", body)
 
     def test_haneda_is_airport_vicinity(self) -> None:
         body = self._get(HANEDA)

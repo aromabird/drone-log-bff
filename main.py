@@ -4,8 +4,10 @@
 日付・離着陸時刻（JST）・飛行時間・離陸地点を返す。`POST /api/export-log` では
 様式1の Excel テンプレートへ入力を書き込み、オンメモリで `.xlsx` を返す。
 `GET /api/check-infrastructure` では Overpass API（失敗時は OSM API）から周辺の
-電力インフラを取得する。詳細半径（既定 300m）と周辺スキャン半径（既定 1km）を
-分け、鉄塔・送電線は安全上の要確認、変電所・発電所などは参考情報として返す。
+電力インフラと半径30m以内の建物（`building=*`）を取得する。詳細半径（既定 300m）と
+周辺スキャン半径（既定 1km）を分け、鉄塔・送電線は安全上の要確認、変電所・発電所などは
+参考情報として返す。建物は30m未満の飛行（特定飛行）の注意喚起に使う助言情報であり、
+カテゴリーを自動で引き上げない。
 あわせて国土地理院 DID2020 タイルから人口集中地区（DID）を、同梱の空港データ
 （OurAirports）から空港等の周辺を判定し、特定飛行の下限カテゴリーを返す。
 `GET /api/weather` では気象庁アメダス（主系）と Open-Meteo（代替）から、
@@ -278,8 +280,16 @@ INFRA_NON_RETRYABLE_CODES = frozenset(
 # あるケース、Kawasaki のように 300m 以内に変電所があるケースを扱う。
 INFRA_NEARBY_RADIUS_M = int(os.getenv("INFRA_NEARBY_RADIUS_M", "1000"))
 INFRA_SCAN_MAX_RADIUS = int(os.getenv("INFRA_SCAN_MAX_RADIUS", "2000"))
+# 建物（building=*）の近接判定。第三者の物件から30m未満の飛行は特定飛行
+# （カテゴリーⅡB以上）に該当するため、30m以内の建物を参考情報として検出する。
+# Overpass は way の形状（壁）を返すため、ノードだけが30m外でも壁が30m以内に
+# 入る建物を取りこぼさないよう、取得自体は少し広い半径で行い BFF 側で絞る。
+INFRA_BUILDING_RADIUS_M = int(os.getenv("INFRA_BUILDING_RADIUS_M", "30"))
+INFRA_BUILDING_QUERY_RADIUS_M = int(
+    os.getenv("INFRA_BUILDING_QUERY_RADIUS_M", "60")
+)
 # 周辺スキャン結果をキャッシュする際のスキーマ版。応答項目を変えたら上げる。
-INFRA_SCHEMA_VERSION = 2
+INFRA_SCHEMA_VERSION = 3
 # 最寄り電力設備として返す件数（距離順）。
 INFRA_NEAREST_LIMIT = int(os.getenv("INFRA_NEAREST_LIMIT", "6"))
 # OSM API へフォールバックした場合は detail 半径しか見ていないため、
@@ -350,7 +360,7 @@ app = FastAPI(
         "ドローン飛行日誌 PWA のバックエンド。"
         "DJI の .txt ログをバイナリ解析し、JST の離着陸時刻・飛行時間・"
         "離陸地点を返します。飛行日誌の Excel（様式1）も生成できます。"
-        "周辺の送電線・鉄塔は Overpass API から取得します。"
+        "周辺の送電線・鉄塔と半径30m以内の建物は Overpass API から取得します。"
         "AI 飛行前診断は Gemini API を BFF 経由で呼び出します。"
         "現在の気象（風・天候）は気象庁アメダスを主系に取得します。"
     ),
@@ -435,8 +445,10 @@ class SunTimes(BaseModel):
 
 
 GROUND_RISK_NOTE = (
-    "自動判定は空域（DID・空港等）とOSM上の電力設備（鉄塔・送電線・変電所など）のみです。"
-    "建物・家屋・道路・電柱・配電線・架空線・人・車両など第三者の物件に近接する場合は、"
+    "自動判定は空域（DID・空港等）、OSM上の電力設備（鉄塔・送電線・変電所など）、"
+    "半径30m以内の建物（building=*）のみです。"
+    "建物はOSMに登録があるものを自動検出するため、未登録の建物・塀・道路・電柱・"
+    "配電線・架空線・人・車両など第三者の物件に近接する場合は、"
     "30m未満の飛行にならないよう離隔距離・立入管理措置・許可承認を確認してください。"
     "ストリートビューは撮影時期が古い場合があるため、現地目視も必要です。"
 )
@@ -538,6 +550,23 @@ class PowerScan(BaseModel):
     nearest: list[PowerFeature] = Field(
         default_factory=list, description="中心から近い順の電力設備（最大6件）"
     )
+    nearby_buildings_30m_count: int = Field(
+        0,
+        ge=0,
+        description="半径30m以内に一部でも入る建物（building=*）の件数（参考情報）",
+    )
+    nearest_building_30m_m: int | None = Field(
+        None,
+        ge=0,
+        description="半径30m以内で最も近い建物までの距離（m）。該当なし・不明なら null",
+    )
+    buildings_30m_unknown: bool = Field(
+        False,
+        description=(
+            "建物（30m）の判定を完了できなかったなら true。"
+            "true のとき nearby_buildings_30m_count=0 は「0件」ではなく「不明」"
+        ),
+    )
 
 
 class InfrastructureRisk(BaseModel):
@@ -581,6 +610,26 @@ class InfrastructureRisk(BaseModel):
     lines_count: int = Field(..., ge=0, description="詳細半径内の送電線数")
     power_scan: PowerScan = Field(
         ..., description="詳細半径・周辺スキャン半径ごとの件数と最寄り設備"
+    )
+    nearby_buildings_30m_count: int = Field(
+        0,
+        ge=0,
+        description=(
+            "半径30m以内に一部でも入る建物（building=*）の件数（参考情報）。"
+            "安全性の自動判定・カテゴリーには反映しない"
+        ),
+    )
+    nearest_building_30m_m: int | None = Field(
+        None,
+        ge=0,
+        description="半径30m以内で最も近い建物までの距離（m）。該当なし・不明なら null",
+    )
+    buildings_30m_unknown: bool = Field(
+        False,
+        description=(
+            "建物（30m）の判定を完了できなかったなら true。"
+            "true のとき nearby_buildings_30m_count=0 は「0件」ではなく「不明」"
+        ),
     )
     message: str = Field(..., description="PWA に表示する判定メッセージ")
     source: str = Field(
@@ -962,12 +1011,20 @@ def _to_response(filename: str, summary: FlightSummary) -> dict[str, object]:
 
 
 def _overpass_query(lat: float, lon: float, radius: int) -> str:
-    """指定座標の周辺にある `power=*` の node / way / relation を取得する。
+    """指定座標の周辺にある `power=*` と `building=*` を 1 回のクエリで取得する。
 
-    node と way は `geom` で形状を取得し、送電線（way）は中心からの最短距離を
-    BFF 側で計算する。relation は `center` のみ取得し、距離は概算として扱う。
+    node と way は `geom` で形状を取得し、送電線（way）や建物の壁（way）は
+    中心からの最短距離を BFF 側で計算する。relation は `center` のみ取得し、
+    距離は概算として扱う。
+
+    建物は 30m 判定のために少し広い `INFRA_BUILDING_QUERY_RADIUS_M` で取得し、
+    BFF 側で `INFRA_BUILDING_RADIUS_M` 以内に絞る（way のノードが外側でも
+    壁が 30m 以内に入る建物を取りこぼさないため）。
+    取得を別クエリに分けると HTTP の往復が増えて 5 秒の時間予算を圧迫するため、
+    1 リクエストにまとめる。
     """
 
+    building_radius = max(INFRA_BUILDING_RADIUS_M, INFRA_BUILDING_QUERY_RADIUS_M)
     return (
         "[out:json][timeout:6];\n"
         "(\n"
@@ -976,8 +1033,115 @@ def _overpass_query(lat: float, lon: float, radius: int) -> str:
         ");\n"
         "out tags geom;\n"
         f'relation["power"](around:{radius},{lat:.6f},{lon:.6f});\n'
+        "out tags center;\n"
+        "(\n"
+        f'  node["building"](around:{building_radius},{lat:.6f},{lon:.6f});\n'
+        f'  way["building"](around:{building_radius},{lat:.6f},{lon:.6f});\n'
+        ");\n"
+        "out tags geom;\n"
+        f'relation["building"](around:{building_radius},{lat:.6f},{lon:.6f});\n'
         "out tags center;"
     )
+
+
+def _is_target_building(tags: Any) -> bool:
+    """建物として数えるタグか（`building=no` などの否定値は除外）。"""
+
+    if not isinstance(tags, dict):
+        return False
+    raw = tags.get("building")
+    if raw is None:
+        return False
+    value = str(raw).strip().lower()
+    return bool(value) and value not in {"no", "false", "0"}
+
+
+def _building_proximity_from_elements(
+    elements: list[Any], lat: float, lon: float
+) -> tuple[int, int | None]:
+    """Overpass 要素から半径30m以内の建物件数と最寄り距離を求める。
+
+    way は `geom` の形状（壁）と中心の最短距離で判定するため、ノードが 30m
+    より外側にある建物も検出できる。relation は `center` による概算。
+    座標を持たない要素・建物以外のタグは無視する。
+    """
+
+    count = 0
+    nearest: int | None = None
+    for element in elements:
+        if not isinstance(element, dict):
+            continue
+        if not _is_target_building(element.get("tags")):
+            continue
+        located = _distance_to_element(element, lat, lon)
+        if located is None:
+            continue
+        distance, _approx = located
+        if distance > INFRA_BUILDING_RADIUS_M + 0.5:
+            continue
+        count += 1
+        rounded = max(0, round(distance))
+        if nearest is None or rounded < nearest:
+            nearest = rounded
+    return count, nearest
+
+
+def _building_proximity_from_osm_api(
+    root: ET.Element,
+    nodes: dict[str, tuple[float, float]],
+    lat: float,
+    lon: float,
+) -> tuple[int, int | None, bool]:
+    """OSM API の XML から半径30m以内の建物を数える。
+
+    Returns:
+        (件数, 最寄り距離, 未確認なら True)。relation（マルチポリゴンの建物）は
+        形状の再構成が複雑なため数えず、存在した場合だけ「未確認」を立てる。
+    """
+
+    count = 0
+    nearest: int | None = None
+
+    def add(distance: float) -> None:
+        nonlocal count, nearest
+        if distance > INFRA_BUILDING_RADIUS_M + 0.5:
+            return
+        count += 1
+        rounded = max(0, round(distance))
+        if nearest is None or rounded < nearest:
+            nearest = rounded
+
+    for node in root.findall("node"):
+        tags = {tag.get("k"): tag.get("v") for tag in node.findall("tag")}
+        if not _is_target_building(tags):
+            continue
+        node_id = node.get("id")
+        if not node_id or node_id not in nodes:
+            continue
+        distance = _distance_to_coords(lat, lon, [nodes[node_id]])
+        if distance is not None:
+            add(distance)
+
+    for way in root.findall("way"):
+        tags = {tag.get("k"): tag.get("v") for tag in way.findall("tag")}
+        if not _is_target_building(tags):
+            continue
+        coords: list[tuple[float, float]] = []
+        for nd in way.findall("nd"):
+            ref = nd.get("ref")
+            if ref and ref in nodes:
+                coords.append(nodes[ref])
+        distance = _distance_to_coords(lat, lon, coords)
+        if distance is not None:
+            add(distance)
+
+    relations_unknown = any(
+        _is_target_building(
+            {tag.get("k"): tag.get("v") for tag in relation.findall("tag")}
+        )
+        for relation in root.findall("relation")
+    )
+    return count, nearest, relations_unknown
 
 
 def _overpass_error(code: str, message: str, status_code: int) -> HTTPException:
@@ -1430,6 +1594,9 @@ def _build_power_scan(
     scan_radius: int,
     *,
     scan_complete: bool,
+    nearby_buildings_30m_count: int = 0,
+    nearest_building_30m_m: int | None = None,
+    buildings_30m_unknown: bool = False,
 ) -> PowerScan:
     """設備リストから詳細/周辺の件数とリスクを組み立てる。"""
 
@@ -1442,6 +1609,9 @@ def _build_power_scan(
         within_detail=_power_counts(features, within_detail=True),
         within_scan=_power_counts(features, within_detail=False),
         nearest=nearest,
+        nearby_buildings_30m_count=nearby_buildings_30m_count,
+        nearest_building_30m_m=nearest_building_30m_m,
+        buildings_30m_unknown=buildings_30m_unknown,
     )
 
 
@@ -1489,8 +1659,25 @@ def _parse_overpass_power(
         if feature.distance_m > scan_radius + 1:
             continue
         features.append(feature)
+
+    # 建物の判定失敗で電力設備の結果まで失わないよう、建物だけ縮退させる。
+    try:
+        building_count, nearest_building = _building_proximity_from_elements(
+            elements, lat, lon
+        )
+        buildings_unknown = False
+    except Exception:  # pragma: no cover - 想定外の要素形式
+        logger.exception("building proximity parsing failed")
+        building_count, nearest_building, buildings_unknown = 0, None, True
+
     return _build_power_scan(
-        features, detail_radius, scan_radius, scan_complete=True
+        features,
+        detail_radius,
+        scan_radius,
+        scan_complete=True,
+        nearby_buildings_30m_count=building_count,
+        nearest_building_30m_m=nearest_building,
+        buildings_30m_unknown=buildings_unknown,
     )
 
 
@@ -1611,8 +1798,24 @@ def _parse_osm_api_power(
             )
         )
 
+    # 建物（30m）は OSM API の bbox からも判定できるが、relation 建物は
+    # 形状の再構成が複雑なため数えず「未確認」を立てる（安全側）。
+    try:
+        building_count, nearest_building, buildings_unknown = (
+            _building_proximity_from_osm_api(root, nodes, lat, lon)
+        )
+    except Exception:  # pragma: no cover - 想定外の要素形式
+        logger.exception("OSM API building proximity parsing failed")
+        building_count, nearest_building, buildings_unknown = 0, None, True
+
     return _build_power_scan(
-        features, detail_radius, detail_radius, scan_complete=False
+        features,
+        detail_radius,
+        detail_radius,
+        scan_complete=False,
+        nearby_buildings_30m_count=building_count,
+        nearest_building_30m_m=nearest_building,
+        buildings_30m_unknown=buildings_unknown,
     )
 
 
@@ -1981,7 +2184,7 @@ def _infra_cache_put(
 
     ttl = (
         INFRA_CACHE_TTL_SECONDS
-        if scan.scan_complete
+        if scan.scan_complete and not scan.buildings_30m_unknown
         else min(INFRA_CACHE_TTL_SECONDS, INFRA_PARTIAL_CACHE_TTL_SECONDS)
     )
     expires_at = time.monotonic() + ttl
@@ -2197,8 +2400,8 @@ def _degraded_infra_result(
     elapsed_ms = int((time.monotonic() - started) * 1000)
     message = (
         "周辺インフラと空域の確認が時間内に完了しませんでした。"
-        "電力設備（鉄塔・送電線・変電所など）の有無と DID は判定できていません"
-        "（DIPS と現地確認で判断してください）。"
+        "電力設備（鉄塔・送電線・変電所など）と半径30m以内の建物の有無、"
+        "DID は判定できていません（DIPS と現地確認で判断してください）。"
     )
     if airspace["legal_flags"]:
         message += f"なお{'・'.join(airspace['category_reasons'])}のため特定飛行に該当します。"
@@ -2230,7 +2433,11 @@ def _degraded_infra_result(
             scan_radius_m=_infra_scan_radius(radius),
             scan_complete=False,
             risk_level="unknown",
+            buildings_30m_unknown=True,
         ),
+        nearby_buildings_30m_count=0,
+        nearest_building_30m_m=None,
+        buildings_30m_unknown=True,
         power_unknown=True,
         message=message,
         source="unknown",
@@ -2378,6 +2585,10 @@ async def check_infrastructure(
     power_nearby_detected: bool | None = (
         scan_total > 0 if power_scan.scan_complete else (True if scan_total > 0 else None)
     )
+    # 建物（30m）は参考情報。power_risk_level / safety_flags / category_min には反映しない。
+    buildings_30m_count = power_scan.nearby_buildings_30m_count
+    nearest_building_30m_m = power_scan.nearest_building_30m_m
+    buildings_30m_unknown = power_scan.buildings_30m_unknown
 
     airspace = legal.judge_airspace(lat, lon, is_did)
     airport = airspace["airport"]
@@ -2486,7 +2697,7 @@ async def check_infrastructure(
     elif power_scan.risk_level == "none":
         infra_note = (
             f"OSM上は半径{scan_radius}m以内に電力設備の登録が0件でした"
-            "（配電線・架空線・電柱・建物・車両などは未確認）"
+            "（配電線・架空線・電柱・車両などは未確認。建物は別途30m判定）"
         )
     else:
         infra_note = (
@@ -2495,12 +2706,36 @@ async def check_infrastructure(
             "（OSMの電力設備マッピングは完全ではないため、現地確認が必要です）"
         )
 
-    message = f"{airspace_note}。{infra_note}"
+    if buildings_30m_unknown:
+        building_note = (
+            "半径30m以内の建物は判定できませんでした"
+            "（現地・ストリートビューで建物との離隔距離を確認してください）。"
+        )
+    elif buildings_30m_count > 0:
+        nearest_text = (
+            f"（最寄り約{nearest_building_30m_m}m）"
+            if nearest_building_30m_m is not None
+            else ""
+        )
+        building_note = (
+            f"半径{INFRA_BUILDING_RADIUS_M}m以内に建物{buildings_30m_count}件"
+            f"{nearest_text}を検知しました。"
+            "建物から30m未満の飛行は特定飛行（カテゴリーⅡB以上）に該当するため、"
+            "離隔距離・立入管理措置・許可承認を確認してください。"
+        )
+    else:
+        building_note = (
+            f"半径{INFRA_BUILDING_RADIUS_M}m以内に建物の登録はありません"
+            "（OSM未登録の建物・塀は現地確認が必要です）。"
+        )
+
+    message = f"{airspace_note}。{infra_note}{building_note}"
     elapsed_ms = int((time.monotonic() - started) * 1000)
 
     logger.info(
         "check-infrastructure: lat=%.6f lon=%.6f radius=%d scan=%d risk=%s "
         "towers=%d lines=%d transmission=%s facility=%s nearby=%s nearby_unknown=%s "
+        "buildings30m=%s nearest_building30m=%s buildings_unknown=%s "
         "source=%s did=%s airport=%s distance_m=%s category=%s basis=%s "
         "cached=%s night=%s twilight=%s sunrise=%s sunset=%s elapsed_ms=%d",
         lat,
@@ -2514,6 +2749,9 @@ async def check_infrastructure(
         power_facility_detected,
         power_nearby_detected,
         nearby_unknown,
+        buildings_30m_count,
+        nearest_building_30m_m if nearest_building_30m_m is not None else "-",
+        buildings_30m_unknown,
         source,
         is_did,
         airport["icao"] if airport else "-",
@@ -2538,6 +2776,9 @@ async def check_infrastructure(
         towers_count=towers_count,
         lines_count=lines_count,
         power_scan=power_scan,
+        nearby_buildings_30m_count=buildings_30m_count,
+        nearest_building_30m_m=nearest_building_30m_m,
+        buildings_30m_unknown=buildings_30m_unknown,
         power_unknown=False,
         message=message,
         source=source,
@@ -3979,6 +4220,15 @@ class DiagnoseInfrastructure(BaseModel):
     power_scan: PowerScan | None = Field(
         None, description="詳細半径・周辺スキャン半径ごとの件数と最寄り設備"
     )
+    nearby_buildings_30m_count: int = Field(
+        0, ge=0, description="半径30m以内の建物（building=*）の件数（参考情報）"
+    )
+    nearest_building_30m_m: int | None = Field(
+        None, ge=0, description="半径30m以内で最も近い建物までの距離（m）"
+    )
+    buildings_30m_unknown: bool = Field(
+        False, description="建物（30m）の判定を完了できなかったか"
+    )
     message: str = Field("", max_length=600, description="判定メッセージ")
     source: str = Field("", max_length=32, description="取得元（osm-api / overpass）")
     is_did: bool | None = Field(None, description="DID 内なら true、判定不能なら null")
@@ -4080,6 +4330,8 @@ def _build_diagnosis_prompt(req: DiagnoseRequest, has_image: bool) -> str:
         "- 空域の特定飛行判定とカテゴリーは、データ内の「空域の特定飛行判定」「空域から決まる下限カテゴリー」を優先し、独自に引き下げない。",
         "- 空域（法令）の判定と、地上・周辺リスク（第三者との距離や周囲の状況）を分けて示す。",
         "- 人・建物・道路など第三者の物件から30m以上離れているかを必ず確認項目に含める。",
+        "- 建物が30m以内に検出された場合は、離隔距離の確保または立入管理措置・許可承認が必要と明記する。",
+        "- 建物の自動検出はOSMに登録されたbuilding=*のみで、未登録の建物・塀・物置などは現地確認が必要と添える。",
         "- DID外・カテゴリーⅠでも、建物密集地・住宅地・道路沿いでは30m未満の飛行になるおそれがあると明記する。",
         "- 配電線・架空線・電柱・アンテナは地図やOSMに載らない場合が多いため、ストリートビュー・現地目視での確認を促す。",
         "- 歩行者・自転車・車両の通行、離着陸スペース・緊急着陸地点・退避経路を確認項目に含める。",
@@ -4191,6 +4443,14 @@ def _build_diagnosis_prompt(req: DiagnoseRequest, has_image: bool) -> str:
             nearby_scan_summary = (
                 "未確認（詳細半径のみ）" if infra.nearby_unknown else "確認済み"
             )
+        if infra.buildings_30m_unknown:
+            building_summary = "判定不能（現地・ストリートビューで確認が必要）"
+        elif infra.nearby_buildings_30m_count > 0:
+            building_summary = f"{infra.nearby_buildings_30m_count}件"
+            if infra.nearest_building_30m_m is not None:
+                building_summary += f"（最寄り約{infra.nearest_building_30m_m}m）"
+        else:
+            building_summary = "OSM上は0件（未登録の建物・塀は現地確認が必要）"
         lines += [
             _ai_line("周辺インフラ", infra_summary),
             _ai_line("鉄塔数", infra.towers_count, "件"),
@@ -4198,6 +4458,7 @@ def _build_diagnosis_prompt(req: DiagnoseRequest, has_image: bool) -> str:
             _ai_line("リスク段階", infra.power_risk_level),
             _ai_line("変電所・発電所", infra.power_facility_detected),
             _ai_line("周辺1kmの走査", nearby_scan_summary),
+            _ai_line("30m以内の建物", building_summary),
             _ai_line("インフラ判定", infra.message),
             _ai_line(
                 "空域の特定飛行判定",

@@ -9,8 +9,8 @@ PWA がそのまま使える飛行サマリー JSON を返します。
 準拠した Excel テンプレートへ入力を書き込み、`openpyxl` + `io.BytesIO` で
 オンメモリ生成した `.xlsx` を返します（ディスクへは保存しません）。
 
-`GET /api/check-infrastructure` では、指定座標の周辺にある**電力設備**を
-Overpass API（OpenStreetMap・失敗時は OSM API）から取得し、あわせて国土地理院
+`GET /api/check-infrastructure` では、指定座標の周辺にある**電力設備**と
+**半径30m以内の建物**を Overpass API（OpenStreetMap・失敗時は OSM API）から取得し、あわせて国土地理院
 DID2020 タイル（人口集中地区）と同梱の空港データ（OurAirports）から空域を判定して、
 PWA のリスク判定・特定飛行区分用 JSON を返します。判定は **詳細半径**
 （`radius`・既定 300m）と **周辺スキャン半径**（`max(1000, radius)`・上限 2000m）の
@@ -18,6 +18,12 @@ PWA のリスク判定・特定飛行区分用 JSON を返します。判定は 
 配電線は参考情報として返し、変電所（66kV を含む）だけでは特定飛行へ自動で
 引き上げません。OSM 上の登録が 0 件でも「異常なし」とは断定せず、
 `ground_risk_note` と「0 件 ≠ 安全」の注意を返します。
+
+建物（`building=*`）は詳細半径とは別に **60m の範囲を同じ Overpass クエリで取得**し、
+BFF 側で **30m 以内**（way は壁との最短距離）に絞って
+`nearby_buildings_30m_count` / `nearest_building_30m_m` として返します。これは
+「第三者の物件から30m未満」の確認を助ける**参考情報**であり、`power_risk_level` /
+`safety_flags` / `category_min` を自動で変更しません。
 
 `GET /api/reverse-geocode` では、指定座標の日本の住所を Google Maps Geocoding API
 から取得し、「日本、〒…」を除いた住所文字列を返します。キーは BFF の `.env` だけで
@@ -313,13 +319,26 @@ curl -sS "http://127.0.0.1:8000/api/flight-records?status=pre_flight_ready"
 - 成功時: `200` + 下記 JSON
 - 入力不備: `422`（FastAPI 標準）
 - 取得元の優先順
-  - 主系: Overpass API の `power=*`（node / way / relation）。既定ミラーは
+  - 主系: Overpass API の `power=*`（node / way / relation）と `building=*`
+    （node / way / relation・60m）。**建物は別 HTTP にせず同じクエリへ含め**、
+    5 秒の時間予算を圧迫しません。既定ミラーは
     `overpass.openstreetmap.fr` → `overpass-api.de` → `overpass.kumi.systems` →
     `overpass.private.coffee` の順です。
   - 全ミラー失敗時: 公式 OSM API（`/api/0.6/map`）へフォールバック。OSM API は
     **詳細半径のみ**を取得するため、詳細半径 < 要求した周辺半径のときは
     `power_scan.scan_complete=false` / `nearby_unknown=true` として
-    「周辺 1km は未確認」を明示します。
+    「周辺 1km は未確認」を明示します。建物は bbox 内の node / way から判定し、
+    relation 建物（マルチポリゴン）がある場合は `buildings_30m_unknown=true` に
+    します（形状の再構成は行わない）。
+- 建物（30m）の判定
+  - `building=*` のうち `building=no` / `False` / `0` / 空値は除外します。
+  - node は座標、way は `geometry` の線分との最短距離で判定するため、**ノードが
+    30m 外でも壁が 30m 以内に入る建物**を検出できます。relation は `center` による概算。
+  - 建物の解析だけが失敗した場合は、電力設備の結果を保ったまま
+    `buildings_30m_unknown=true` に縮退します（全体を 502 にしない）。
+  - 建物は参考情報であり、`power_risk_level` / `safety_flags` / `category_min` を
+    変更しません。PWA は `nearby_buildings_30m_count > 0` のとき警告と
+    「人または物件から30m未満」のワンタップ ON を表示します（自動 ON はしない）。
 - タグ分類（`PowerFeature.kind`）
   - **高リスク（high）**: `tower`、`line` / `cable`、`portal`、`catenary_mast`。
     `location=underground` / `underground=yes` の線は高リスクから除外します。
@@ -340,9 +359,9 @@ curl -sS "http://127.0.0.1:8000/api/flight-records?status=pre_flight_ready"
     恒久的な失敗（`osm_api_area_too_large` など）は再試行しません。
   - **メモリキャッシュ**: 同じエリア（緯度・経度を小数第3位＝約 100m に丸めた値＋
     詳細半径＋スキャン半径＋`INFRA_SCHEMA_VERSION`）の結果を保持します。
-    フルスキャンは `INFRA_CACHE_TTL_SECONDS`（既定 10 分）、OSM API フォールバックの
-    部分結果は `INFRA_PARTIAL_CACHE_TTL_SECONDS`（既定 60 秒）で失効します。
-    キャッシュから返した場合は `cached=true` になります。
+    フルスキャンは `INFRA_CACHE_TTL_SECONDS`（既定 10 分）、OSM API フォールバックや
+    `buildings_30m_unknown=true` の部分結果は `INFRA_PARTIAL_CACHE_TTL_SECONDS`
+    （既定 60 秒）で失効します。キャッシュから返した場合は `cached=true` になります。
 - 混雑・障害時: `502` / `503` / `504` + エラーコード（例: `overpass_busy`、`osm_api_area_too_large`）
 - 並列化と打ち切り（非同期）
   - エンドポイントは `async def` で、同期 HTTP クライアント（`requests`）による取得は
@@ -357,7 +376,7 @@ curl -sS "http://127.0.0.1:8000/api/flight-records?status=pre_flight_ready"
     PWA は「異常なし」ではなく「判定不能」と表示します。空港周辺は同梱データから
     判定できるため、時間切れでも `legal_flags` / `category_min` に反映します。
   - 正常に 0 件だった場合も「異常なし」とは返さず、
-    「OSM上は半径1000m以内に電力設備の登録が0件でした（配電線・架空線・電柱・建物・車両などは未確認）」
+    「OSM上は半径1000m以内に電力設備の登録が0件でした（配電線・架空線・電柱・車両などは未確認。建物は別途30m判定）」
     と返します。OSM の電力設備マッピングは完全ではないため、**0 件 ≠ 安全**です。
     空域と地上リスクは別物であることを `ground_risk_note` で明示します。
   - PWA 側は 12 秒で打ち切り、無応答時は 10 秒で 1 回だけ自動再試行します（実機 5G の余裕を確保）。
@@ -403,8 +422,11 @@ curl -sS "http://127.0.0.1:8000/api/flight-records?status=pre_flight_ready"
     },
     "nearest": []
   },
-  "message": "人口集中地区（DID）の上空のため特定飛行に該当します（カテゴリーⅡB以上）。OSM上は半径1000m以内に電力設備の登録が0件でした（配電線・架空線・電柱・建物・車両などは未確認）",
-  "ground_risk_note": "自動判定は空域（DID・空港等）とOSM上の電力設備（鉄塔・送電線・変電所など）のみです。建物・家屋・道路・電柱・配電線・架空線・人・車両など第三者の物件に近接する場合は、30m未満の飛行にならないよう離隔距離・立入管理措置・許可承認を確認してください。ストリートビューは撮影時期が古い場合があるため、現地目視も必要です。",
+  "nearby_buildings_30m_count": 0,
+  "nearest_building_30m_m": null,
+  "buildings_30m_unknown": false,
+  "message": "人口集中地区（DID）の上空のため特定飛行に該当します（カテゴリーⅡB以上）。OSM上は半径1000m以内に電力設備の登録が0件でした（配電線・架空線・電柱・車両などは未確認。建物は別途30m判定）。半径30m以内に建物の登録はありません（OSM未登録の建物・塀は現地確認が必要です）。",
+  "ground_risk_note": "自動判定は空域（DID・空港等）、OSM上の電力設備（鉄塔・送電線・変電所など）、半径30m以内の建物（building=*）のみです。建物はOSMに登録があるものを自動検出するため、未登録の建物・塀・道路・電柱・配電線・架空線・人・車両など第三者の物件に近接する場合は、30m未満の飛行にならないよう離隔距離・立入管理措置・許可承認を確認してください。ストリートビューは撮影時期が古い場合があるため、現地目視も必要です。",
   "source": "overpass",
   "elapsed_ms": 2265,
   "is_did": true,
@@ -455,16 +477,21 @@ curl -sS "http://127.0.0.1:8000/api/flight-records?status=pre_flight_ready"
 | `nearby_unknown` | 周辺スキャン半径を走査できなかった（OSM API フォールバック・時間切れ等）なら `true`。この場合「周辺 1km は未確認」 |
 | `power_scan` | `detail_radius_m` / `scan_radius_m`（要求した周辺半径）/ `scan_complete`（`false` のとき `within_scan` は詳細半径内のみ）/ `risk_level` / `within_detail` / `within_scan` / `nearest`（距離順・最大6件） |
 | `power_unknown` | `true` のときは電力設備を判定できていない。`towers_count=0` は「0 件」ではなく「不明」 |
-| `ground_risk_note` | 地上・周辺リスク（30m 距離・配電線・電柱・建物・人・車両など）の注意書き。空域判定とは別に現地・ストリートビュー確認が必要な旨 |
+| `nearby_buildings_30m_count` | 半径30m以内に一部でも入る建物（`building=*`）の件数（参考情報）。`power_risk_level` / `safety_flags` / `category_min` には反映しない |
+| `nearest_building_30m_m` | 半径30m以内で最も近い建物までの距離（m）。該当なし・不明なら `null` |
+| `buildings_30m_unknown` | 建物（30m）の判定を完了できなかった場合 `true`。この場合 `nearby_buildings_30m_count=0` は「0 件」ではなく「不明」 |
+| `ground_risk_note` | 地上・周辺リスク（30m 距離・建物・配電線・電柱・人・車両など）の注意書き。空域判定とは別に現地・ストリートビュー確認が必要な旨 |
 | `cached` | `true` のときは同じエリア（約 100m 単位＋詳細半径＋スキャン半径＋スキーマ版）のキャッシュを返した。`source` / 件数は前回取得した実データ |
 | `sun_times` | 日の出・日の入り（`HH:MM`・JST）と夜間・薄明の判定。`astral` による**ローカル計算**（外部通信なし） |
 
 実測例（2026-11-28・Overpass `.fr`）:
 
-| 地点 | 詳細半径300m | 周辺1km | `power_risk_level` | `safety_flags` |
-|---|---|---|---|---|
-| Katori `35.858913,140.613144` | 鉄塔0・送電線0 | 発電所1（約416m） | `low` | 空 |
-| Kawasaki `35.5703003,139.6640855` | 発電機1（約133m）・変電所1（約149m・66kV） | 鉄塔1（約608m）・発電機2 | `medium` | 空（電力由来の特定飛行引き上げなし） |
+| 地点 | 詳細半径300m | 周辺1km | 30m以内の建物 | `power_risk_level` | `safety_flags` |
+|---|---|---|---|---|---|
+| Katori `35.858913,140.613144` | 鉄塔0・送電線0 | 発電所1（約416m） | 21件（最寄り約4m） | `low` | 空 |
+| Kawasaki `35.5703003,139.6640855` | 発電機1（約133m）・変電所1（約149m・66kV） | 鉄塔1（約608m）・発電機2 | 4件（最寄り約6m） | `medium` | 空（電力由来の特定飛行引き上げなし） |
+
+※建物は OSM の `building=*` 登録分のみです。未登録の建物・塀・物置は検出できません。
 
 `sun_times` の判定:
 
@@ -556,6 +583,8 @@ OSM API の bbox は詳細半径から自動計算し、BFF 側で点と線分�
 | `INFRA_NEARBY_RADIUS_M` | `1000` | 周辺スキャンの最低半径（m） |
 | `INFRA_SCAN_MAX_RADIUS` | `2000` | 周辺スキャンの上限半径（m） |
 | `INFRA_NEAREST_LIMIT` | `6` | `power_scan.nearest` に返す最寄り設備の件数 |
+| `INFRA_BUILDING_RADIUS_M` | `30` | 建物を「近接」と判定する半径（m） |
+| `INFRA_BUILDING_QUERY_RADIUS_M` | `60` | 建物を取得する半径（m）。way の壁を取りこぼさないため判定半径より広く取る |
 | `INFRA_TOTAL_TIMEOUT_SECONDS` | `5.0` | `/api/check-infrastructure` 全体の上限（超過時は安全側の既定値へ縮退） |
 | `INFRA_DEADLINE_SECONDS` | `INFRA_TOTAL_TIMEOUT_SECONDS - 0.5` | 個々の取得元（OSM / Overpass / DID）に割り当てる時間 |
 | `INFRA_RETRY_ATTEMPTS` | `3` | 取得元ごとの最大試行回数（指数バックオフ） |
@@ -943,6 +972,9 @@ HTML としては解釈しません。操縦者の氏名・連絡先は受け取
   地中線、施設内の配電設備、民有地の電柱などは検出できない。`power_risk_level=none`
   や `towers_count=0` は「安全」ではなく「OSM 上に登録が無い」ことを意味する。
   変電所・発電所は参考情報であり、高さ・離隔距離・電磁干渉は現地確認が必要。
+- **建物（30m）も OSM の `building=*` 登録分のみ**である。未登録の建物・塀・物置、
+  relation のマルチポリゴン建物（OSM API フォールバック時）は検出できない。0 件でも
+  「30m 以内に建物が無い」と断定せず、現地・ストリートビューで確認する必要がある。
 - 空港等の周辺は進入表面・転移表面の上空という法令上の定義を、空港標点からの
   距離（6km / 12km）で近似した**目安**であり、法的な境界ではない。
 - DID は 2020年国勢調査に基づく DID2020 の判定で、その後の市街化は反映されない。

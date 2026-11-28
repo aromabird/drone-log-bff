@@ -105,6 +105,9 @@ def make_scan(
     detail_radius: int = 300,
     scan_radius: int = 1000,
     nearest: list[main.PowerFeature] | None = None,
+    building_count: int = 0,
+    nearest_building: int | None = None,
+    buildings_unknown: bool = False,
 ) -> main.PowerScan:
     detail_counts = detail or make_counts()
     return main.PowerScan(
@@ -115,6 +118,9 @@ def make_scan(
         within_detail=detail_counts,
         within_scan=scan or detail_counts,
         nearest=nearest or [],
+        nearby_buildings_30m_count=building_count,
+        nearest_building_30m_m=nearest_building,
+        buildings_30m_unknown=buildings_unknown,
     )
 
 
@@ -278,6 +284,32 @@ class PowerClassificationTests(unittest.TestCase):
         self.assertIn("out tags geom", query)
         self.assertIn("out tags center", query)
 
+    def test_overpass_query_requests_buildings_in_same_request(self) -> None:
+        """建物は別 HTTP にせず、同じ Overpass クエリへ含めること。"""
+
+        query = main._overpass_query(35.858913, 140.613144, 300)
+        self.assertIn('node["building"](around:60', query)
+        self.assertIn('way["building"](around:60', query)
+        self.assertIn('relation["building"](around:60', query)
+        # 電力設備は詳細半径のまま（建物だけ 60m に広げる）。
+        self.assertIn('node["power"](around:300', query)
+
+    def test_building_tag_filter(self) -> None:
+        for value in ("yes", "house", "residential", "roof", "construction"):
+            with self.subTest(value=value):
+                self.assertTrue(main._is_target_building({"building": value}))
+        for tags in (
+            {"building": "no"},
+            {"building": "False"},
+            {"building": "0"},
+            {"building": ""},
+            {},
+            {"power": "tower"},
+        ):
+            with self.subTest(tags=tags):
+                self.assertFalse(main._is_target_building(tags))
+        self.assertFalse(main._is_target_building(None))
+
     def test_default_overpass_mirror_is_fr(self) -> None:
         self.assertEqual(
             main.DEFAULT_OVERPASS_URLS[0],
@@ -357,6 +389,98 @@ class PowerScanParsingTests(unittest.TestCase):
         self.assertFalse(scan.nearest[0].within_detail)
         self.assertTrue(scan.nearest[0].distance_approx)
         self.assertEqual(scan.within_scan.substations, 1)
+
+    def test_buildings_within_30m_are_counted_and_others_excluded(self) -> None:
+        """node / way の壁 / relation を30mで判定し、範囲外と building=no を除外する。"""
+
+        inside = offset(*KATORI, 20, 0)
+        outside = offset(*KATORI, 45, 0)
+        # 壁の両端は中心から約55m（30m超）だが、線分は中心から25m。
+        wall_a = offset(*KATORI, 25, -50)
+        wall_b = offset(*KATORI, 25, 50)
+        rel_center = offset(*KATORI, 10, 0)
+        payload = {
+            "elements": [
+                node(6001, inside[0], inside[1], {"building": "yes"}),
+                node(6002, outside[0], outside[1], {"building": "house"}),
+                node(6003, inside[0], inside[1], {"building": "no"}),
+                {
+                    "type": "way",
+                    "id": 6101,
+                    "geometry": [
+                        {"lat": wall_a[0], "lon": wall_a[1]},
+                        {"lat": wall_b[0], "lon": wall_b[1]},
+                    ],
+                    "tags": {"building": "house"},
+                },
+                {
+                    "type": "relation",
+                    "id": 6201,
+                    "center": {"lat": rel_center[0], "lon": rel_center[1]},
+                    "tags": {"building": "yes"},
+                },
+            ]
+        }
+        scan = main._parse_overpass_power(
+            payload, *KATORI, detail_radius=300, scan_radius=1000
+        )
+
+        self.assertEqual(scan.nearby_buildings_30m_count, 3)
+        self.assertEqual(scan.nearest_building_30m_m, 10)
+        self.assertFalse(scan.buildings_30m_unknown)
+        # 建物だけでは電力リスクを変えない。
+        self.assertEqual(scan.risk_level, "none")
+        self.assertEqual(scan.within_detail.towers, 0)
+        self.assertEqual(scan.within_detail.lines, 0)
+
+    def test_building_parse_failure_only_degrades_buildings(self) -> None:
+        """建物の解析失敗でも電力設備の結果は返し、建物だけ unknown にする。"""
+
+        with patch.object(
+            main,
+            "_building_proximity_from_elements",
+            side_effect=RuntimeError("bad building"),
+        ):
+            scan = main._parse_overpass_power(
+                kawasaki_payload(), *KAWASAKI, detail_radius=300, scan_radius=1000
+            )
+
+        self.assertEqual(scan.risk_level, "medium")
+        self.assertEqual(scan.within_detail.substations, 1)
+        self.assertTrue(scan.buildings_30m_unknown)
+        self.assertEqual(scan.nearby_buildings_30m_count, 0)
+        self.assertIsNone(scan.nearest_building_30m_m)
+
+    def test_osm_api_building_ways_and_relations(self) -> None:
+        """OSM XML でも壁（way）を判定し、relation 建物は未確認として扱う。"""
+
+        inside = offset(*KATORI, 15, 0)
+        outside = offset(*KATORI, 45, 0)
+        wall_a = offset(*KATORI, 20, -40)
+        wall_b = offset(*KATORI, 20, 40)
+        base = f"""<?xml version="1.0" encoding="UTF-8"?>
+<osm version="0.6">
+  <node id="71" lat="{inside[0]}" lon="{inside[1]}"><tag k="building" v="yes"/></node>
+  <node id="72" lat="{wall_a[0]}" lon="{wall_a[1]}"/>
+  <node id="73" lat="{wall_b[0]}" lon="{wall_b[1]}"/>
+  <way id="74"><nd ref="72"/><nd ref="73"/><tag k="building" v="house"/></way>
+  <node id="75" lat="{outside[0]}" lon="{outside[1]}"><tag k="building" v="yes"/></node>
+  <node id="76" lat="{inside[0]}" lon="{inside[1]}"><tag k="building" v="no"/></node>
+"""
+        root = ET.fromstring(base + "</osm>")
+        scan = main._parse_osm_api_power(root, *KATORI, detail_radius=300)
+        self.assertEqual(scan.nearby_buildings_30m_count, 2)
+        self.assertEqual(scan.nearest_building_30m_m, 15)
+        self.assertFalse(scan.buildings_30m_unknown)
+
+        with_relation = ET.fromstring(
+            base
+            + '  <relation id="77"><tag k="building" v="yes"/>'
+            + '<member type="way" ref="74" role="outer"/></relation>\n</osm>'
+        )
+        scan2 = main._parse_osm_api_power(with_relation, *KATORI, detail_radius=300)
+        self.assertEqual(scan2.nearby_buildings_30m_count, 2)
+        self.assertTrue(scan2.buildings_30m_unknown)
 
     def test_underground_line_is_low_and_excluded_from_lines(self) -> None:
         lat, lon = offset(*KATORI, 100, 0)
@@ -542,6 +666,38 @@ class CheckInfrastructureTests(unittest.TestCase):
         self.assertIn("自動で引き上げていません", body["message"])
         self.assertNotIn("異常なし", body["message"])
 
+    def test_buildings_are_advisory_and_do_not_change_category(self) -> None:
+        """30m以内の建物は参考情報として返し、カテゴリー・安全フラグを変えない。"""
+
+        first = offset(*KATORI, 20, 0)
+        second = offset(*KATORI, 28, 0)
+        payload = {
+            "elements": [
+                node(7001, first[0], first[1], {"building": "yes"}),
+                node(7002, second[0], second[1], {"building": "house"}),
+            ]
+        }
+        scan = main._parse_overpass_power(
+            payload, *KATORI, detail_radius=300, scan_radius=1000
+        )
+        response = self._get(scan=scan, lat=KATORI[0], lon=KATORI[1])
+
+        self.assertEqual(response.status_code, 200, response.text)
+        body = response.json()
+        self.assertEqual(body["nearby_buildings_30m_count"], 2)
+        self.assertEqual(body["nearest_building_30m_m"], 20)
+        self.assertFalse(body["buildings_30m_unknown"])
+        self.assertFalse(body["power_risk_detected"])
+        self.assertEqual(body["power_risk_level"], "none")
+        self.assertEqual(body["safety_flags"], [])
+        self.assertEqual(body["category_min"], "I")
+        self.assertFalse(body["is_specific_flight"])
+        self.assertIn("建物2件", body["message"])
+        self.assertIn("カテゴリーⅡB以上", body["message"])
+        self.assertNotIn("異常なし", body["message"])
+        # 建物は PowerScan にも保持する（PWA / AI 診断が参照する）。
+        self.assertEqual(body["power_scan"]["nearby_buildings_30m_count"], 2)
+
     def test_complete_zero_is_not_reported_as_safe(self) -> None:
         response = self._get(scan=make_scan(risk="none"))
 
@@ -703,6 +859,10 @@ class CheckInfrastructureTests(unittest.TestCase):
         self.assertTrue(body["nearby_unknown"])
         self.assertEqual(body["towers_count"], 0)
         self.assertEqual(body["lines_count"], 0)
+        self.assertEqual(body["nearby_buildings_30m_count"], 0)
+        self.assertIsNone(body["nearest_building_30m_m"])
+        self.assertTrue(body["buildings_30m_unknown"])
+        self.assertIn("建物の有無", body["message"])
         self.assertEqual(body["source"], "unknown")
         self.assertTrue(body["legal_unknown"])
         self.assertIsNone(body["is_did"])
@@ -983,7 +1143,7 @@ class InfraProviderTests(unittest.TestCase):
     def test_repeated_check_uses_cache(self) -> None:
         """同じエリアの再チェックは外部を叩かず、cached=true で返すこと。"""
 
-        scan = make_scan(risk="low")
+        scan = make_scan(risk="low", building_count=2, nearest_building=17)
         with patch.object(
             main, "_fetch_power_scan_once", return_value=scan
         ) as fetch:
@@ -992,6 +1152,8 @@ class InfraProviderTests(unittest.TestCase):
 
         self.assertEqual(first, (scan, "overpass", False))
         self.assertEqual(second, (scan, "overpass", True))
+        self.assertEqual(second[0].nearby_buildings_30m_count, 2)
+        self.assertEqual(second[0].nearest_building_30m_m, 17)
         self.assertEqual(fetch.call_count, 1)
 
     def test_cache_expires(self) -> None:
@@ -1010,6 +1172,16 @@ class InfraProviderTests(unittest.TestCase):
         partial = make_scan(complete=False, risk="unknown", scan_radius=300)
         with patch.object(main, "INFRA_PARTIAL_CACHE_TTL_SECONDS", -1.0):
             main._infra_cache_put(key, partial, "osm-api")
+
+        self.assertIsNone(main._infra_cache_get(key))
+
+    def test_building_unknown_also_uses_short_ttl(self) -> None:
+        """建物だけ判定不能の結果も短い TTL で失効させること。"""
+
+        key = main._infra_cache_key(LAT, LON, 300, 1000)
+        partial = make_scan(buildings_unknown=True)
+        with patch.object(main, "INFRA_PARTIAL_CACHE_TTL_SECONDS", -1.0):
+            main._infra_cache_put(key, partial, "overpass")
 
         self.assertIsNone(main._infra_cache_get(key))
 

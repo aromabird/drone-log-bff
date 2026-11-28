@@ -215,6 +215,33 @@ class DiagnoseEndpointTest(unittest.TestCase):
         self.assertIn("変電所・発電所: あり", prompt)
         self.assertIn("周辺1kmの走査: 確認済み", prompt)
 
+    def test_building_proximity_is_reflected_in_prompt(self) -> None:
+        captured: dict = {}
+
+        def fake_gemini(prompt, image_base64, image_mime_type):
+            captured["prompt"] = prompt
+            return "・総合判断: 建物との離隔距離を確認してください。"
+
+        payload = dict(BASE_PAYLOAD)
+        payload["infrastructure"] = {
+            "power_risk_detected": False,
+            "power_risk_level": "none",
+            "nearby_buildings_30m_count": 2,
+            "nearest_building_30m_m": 12,
+            "buildings_30m_unknown": False,
+            "message": "半径30m以内に建物2件を検知しました。",
+            "source": "overpass",
+        }
+
+        with patch.object(main, "GEMINI_API_KEY", "test-key"), \
+                patch.object(main, "_request_gemini_text", side_effect=fake_gemini):
+            response = client.post("/api/diagnose", json=payload)
+
+        self.assertEqual(response.status_code, 200, response.text)
+        prompt = captured["prompt"]
+        self.assertIn("30m以内の建物: 2件（最寄り約12m）", prompt)
+        self.assertIn("建物の自動検出はOSMに登録されたbuilding=*のみ", prompt)
+
     def test_zero_power_counts_are_not_reported_as_no_anomaly(self) -> None:
         captured: dict = {}
 
