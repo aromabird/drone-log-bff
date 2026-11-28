@@ -3,8 +3,9 @@
 `POST /api/parse-log` で DJI の `.txt` ログをバイナリ解析し、PWA が使う
 日付・離着陸時刻（JST）・飛行時間・離陸地点を返す。`POST /api/export-log` では
 様式1の Excel テンプレートへ入力を書き込み、オンメモリで `.xlsx` を返す。
-`GET /api/check-infrastructure` では OSM API / Overpass API から周辺の送電線・
-鉄塔を取得する（小半径は応答の速い OSM API を優先し、失敗時のみ Overpass）。
+`GET /api/check-infrastructure` では Overpass API（失敗時は OSM API）から周辺の
+電力インフラを取得する。詳細半径（既定 300m）と周辺スキャン半径（既定 1km）を
+分け、鉄塔・送電線は安全上の要確認、変電所・発電所などは参考情報として返す。
 あわせて国土地理院 DID2020 タイルから人口集中地区（DID）を、同梱の空港データ
 （OurAirports）から空港等の周辺を判定し、特定飛行の下限カテゴリーを返す。
 `GET /api/weather` では気象庁アメダス（主系）と Open-Meteo（代替）から、
@@ -220,15 +221,14 @@ _AMEDAS_TABLE: dict[str, dict[str, Any]] = {}
 _AMEDAS_TABLE_FETCHED_AT = 0.0
 _AMEDAS_TABLE_LOCK = threading.Lock()
 
-# 周辺インフラ（送電線・鉄塔）の取得設定。
+# 周辺インフラ（電力設備）の取得設定。
 #
-# Overpass API は混雑・クォータ超過（406/429）で無応答になることが多く、
-# 待たされる割に成功率が低い。そのため既定では「小さい半径なら OSM API を
-# 先に試す」順序にしている（OSM API は 300m 程度の bbox なら数秒で返る）。
-# radius が OSM_API_PREFERRED_MAX_RADIUS を超えるときだけ Overpass を先に試す。
-# 既定のミラー。1 つが混雑・停止していても次へフォールバックできるよう複数持つ
-# （上から順に試す）。`OVERPASS_API_URLS` をカンマ区切りで設定すると差し替え可能。
+# Overpass API は `power=*` を一括で取得でき、鉄塔・送電線だけでなく変電所・
+# 発電所・配電線も同時に評価できる。既定では応答が安定している
+# `overpass.openstreetmap.fr` を先頭にし、失敗時のみ公式 OSM API へ落とす。
+# ミラーは上から順に試す。`OVERPASS_API_URLS` をカンマ区切りで設定すると差し替え可能。
 DEFAULT_OVERPASS_URLS = (
+    "https://overpass.openstreetmap.fr/api/interpreter",
     "https://overpass-api.de/api/interpreter",
     "https://overpass.kumi.systems/api/interpreter",
     "https://overpass.private.coffee/api/interpreter",
@@ -242,9 +242,9 @@ OVERPASS_API_URLS = [
     ).split(",")
     if url.strip()
 ]
-# タイムアウトしたミラーを待ち続けないよう、接続3秒・応答5秒に抑える。
+# タイムアウトしたミラーを待ち続けないよう、接続1.5秒・応答2.5秒に抑える。
 # ミラーは順に試し、応答が得られない場合は次の URL へ切り替える。
-OVERPASS_REQUEST_TIMEOUT = (3.0, 5.0)
+OVERPASS_REQUEST_TIMEOUT = (1.5, 2.5)
 OVERPASS_TRANSIENT_STATUS = frozenset({406, 429, 502, 503, 504})
 # Overpass が落ちていると判定したら、この秒数だけ Overpass を試さない。
 OVERPASS_COOLDOWN_SECONDS = 300.0
@@ -273,8 +273,20 @@ INFRA_NON_RETRYABLE_CODES = frozenset(
     }
 )
 
-# これ以下の半径は OSM API を優先する（bbox が小さく 50k node 制限に掛からない）。
-OSM_API_PREFERRED_MAX_RADIUS = 1000
+# 詳細判定（安全フラグ）に使う既定半径とは別に、周辺の電力設備を参考表示する
+# スキャン半径。Katori のように 300m 以内に何も無くても 1km 以内に発電所が
+# あるケース、Kawasaki のように 300m 以内に変電所があるケースを扱う。
+INFRA_NEARBY_RADIUS_M = int(os.getenv("INFRA_NEARBY_RADIUS_M", "1000"))
+INFRA_SCAN_MAX_RADIUS = int(os.getenv("INFRA_SCAN_MAX_RADIUS", "2000"))
+# 周辺スキャン結果をキャッシュする際のスキーマ版。応答項目を変えたら上げる。
+INFRA_SCHEMA_VERSION = 2
+# 最寄り電力設備として返す件数（距離順）。
+INFRA_NEAREST_LIMIT = int(os.getenv("INFRA_NEAREST_LIMIT", "6"))
+# OSM API へフォールバックした場合は detail 半径しか見ていないため、
+# 周辺未確認を長くキャッシュしない（次回の Overpass 復帰で更新できるように）。
+INFRA_PARTIAL_CACHE_TTL_SECONDS = float(
+    os.getenv("INFRA_PARTIAL_CACHE_TTL_SECONDS", "60")
+)
 
 # 1リクエストあたりの総処理時間の上限。
 #
@@ -305,7 +317,9 @@ INFRA_DEADLINE_SECONDS = float(
 INFRA_CACHE_TTL_SECONDS = float(os.getenv("INFRA_CACHE_TTL_SECONDS", "600"))
 INFRA_CACHE_MAX_ENTRIES = int(os.getenv("INFRA_CACHE_MAX_ENTRIES", "256"))
 INFRA_CACHE_PRECISION = int(os.getenv("INFRA_CACHE_PRECISION", "3"))
-_INFRA_CACHE: dict[tuple[float, float, int], tuple[float, int, int, str]] = {}
+_INFRA_CACHE: dict[
+    tuple[float, float, int, int, int], tuple[float, "PowerScan", str]
+] = {}
 # 保護するのは辞書操作のみ（数マイクロ秒）。ネットワーク I/O 中はロックを持たない。
 _INFRA_CACHE_LOCK = threading.Lock()
 
@@ -421,21 +435,153 @@ class SunTimes(BaseModel):
 
 
 GROUND_RISK_NOTE = (
-    "自動判定は空域（DID・空港等）とOSM上の鉄塔・送電線のみです。"
+    "自動判定は空域（DID・空港等）とOSM上の電力設備（鉄塔・送電線・変電所など）のみです。"
     "建物・家屋・道路・電柱・配電線・架空線・人・車両など第三者の物件に近接する場合は、"
     "30m未満の飛行にならないよう離隔距離・立入管理措置・許可承認を確認してください。"
     "ストリートビューは撮影時期が古い場合があるため、現地目視も必要です。"
 )
 
 
+PowerKind = Literal[
+    "tower",
+    "line",
+    "portal",
+    "catenary_mast",
+    "minor_line",
+    "pole",
+    "substation",
+    "plant",
+    "generator",
+    "other",
+]
+PowerRiskLevel = Literal["high", "medium", "low", "none", "unknown"]
+
+
+class PowerFeature(BaseModel):
+    """OSM 上の電力設備 1 件（距離は中心座標からの最短距離）。"""
+
+    kind: PowerKind = Field(..., description="正規化した設備種別")
+    osm_type: Literal["node", "way", "relation"] = Field(
+        ..., description="OSM の要素種別"
+    )
+    osm_id: int | None = Field(None, description="OSM の要素 ID")
+    name: str = Field("", description="name タグ")
+    operator: str = Field("", description="operator タグ")
+    voltage_kv: float | None = Field(
+        None, ge=0, description="voltage タグを kV に正規化した最大値"
+    )
+    distance_m: int = Field(..., ge=0, description="中心からの最短距離（m・四捨五入）")
+    within_detail: bool = Field(
+        ..., description="詳細半径（クエリの radius）以内なら true"
+    )
+    underground: bool = Field(False, description="地中・地下設備なら true")
+    distance_approx: bool = Field(
+        False, description="関係の中心座標など概算距離なら true"
+    )
+
+
+class PowerCounts(BaseModel):
+    """電力設備の件数（詳細半径内または周辺スキャン内）。"""
+
+    towers: int = Field(0, ge=0, description="鉄塔（power=tower）")
+    lines: int = Field(
+        0, ge=0, description="架空の送電線・ケーブル（power=line/cable）"
+    )
+    underground_lines: int = Field(
+        0,
+        ge=0,
+        description=(
+            "地中・地下の送電線・ケーブル（location=underground 等）。"
+            "安全フラグ・後方互換の lines には含めない"
+        ),
+    )
+    minor_lines: int = Field(0, ge=0, description="配電線（power=minor_line）")
+    poles: int = Field(0, ge=0, description="電柱（power=pole）")
+    substations: int = Field(0, ge=0, description="変電所・変換所など")
+    plants: int = Field(0, ge=0, description="発電所（power=plant）")
+    generators: int = Field(0, ge=0, description="発電機（power=generator）")
+    other: int = Field(0, ge=0, description="その他の電力設備（門型・架線柱など）")
+
+
+class PowerScan(BaseModel):
+    """詳細半径と周辺スキャン半径を分けた電力インフラの走査結果。"""
+
+    detail_radius_m: int = Field(..., ge=0, description="安全判定に使う詳細半径")
+    scan_radius_m: int = Field(
+        ...,
+        ge=0,
+        description=(
+            "要求した周辺スキャン半径。scan_complete=false のときは"
+            "実際には詳細半径のみ取得している"
+        ),
+    )
+    scan_complete: bool = Field(
+        ...,
+        description=(
+            "scan_radius_m の全体を走査できたなら true。"
+            "OSM API フォールバックで詳細半径 < 要求した周辺半径のときは false"
+        ),
+    )
+    risk_level: PowerRiskLevel = Field(
+        ..., description="詳細半径内の設備から決めたリスク（high/medium/low/none/unknown）"
+    )
+    within_detail: PowerCounts = Field(
+        default_factory=PowerCounts, description="詳細半径内の件数"
+    )
+    within_scan: PowerCounts = Field(
+        default_factory=PowerCounts,
+        description=(
+            "周辺スキャン半径内の件数（詳細を含む）。"
+            "scan_complete=false のときは詳細半径内のみ"
+        ),
+    )
+    nearest: list[PowerFeature] = Field(
+        default_factory=list, description="中心から近い順の電力設備（最大6件）"
+    )
+
+
 class InfrastructureRisk(BaseModel):
-    """周辺インフラ（送電線・鉄塔）と空域（DID・空港）のチェック結果。"""
+    """周辺インフラ（電力設備）と空域（DID・空港）のチェック結果。"""
 
     power_risk_detected: bool = Field(
-        ..., description="鉄塔または送電線が1つ以上あれば true"
+        ...,
+        description=(
+            "詳細半径内に鉄塔または送電線があれば true（後方互換）。"
+            "変電所・発電所のみの場合は false のまま power_facility_detected を見る"
+        ),
     )
-    towers_count: int = Field(..., ge=0, description="検索範囲内の鉄塔数")
-    lines_count: int = Field(..., ge=0, description="検索範囲内の送電線数")
+    power_risk_level: PowerRiskLevel = Field(
+        "unknown",
+        description=(
+            "詳細半径内の電力設備から決めたリスク。"
+            "high=鉄塔・送電線、medium=配電線・電柱・66kV以上の変電所、"
+            "low=発電所など参考情報、none=走査範囲に登録なし、unknown=判定不能"
+        ),
+    )
+    power_transmission_detected: bool = Field(
+        False,
+        description="詳細半径内に高リスクの送電設備（鉄塔・送電線・門型など）があれば true",
+    )
+    power_facility_detected: bool = Field(
+        False,
+        description="詳細半径内に変電所・発電所・発電機があれば true",
+    )
+    power_nearby_detected: bool | None = Field(
+        None,
+        description=(
+            "周辺スキャン半径内に電力設備があれば true。"
+            "周辺を走査できていない場合は null"
+        ),
+    )
+    nearby_unknown: bool = Field(
+        False,
+        description="周辺スキャン半径を走査できなかった（OSM API フォールバック等）なら true",
+    )
+    towers_count: int = Field(..., ge=0, description="詳細半径内の鉄塔数")
+    lines_count: int = Field(..., ge=0, description="詳細半径内の送電線数")
+    power_scan: PowerScan = Field(
+        ..., description="詳細半径・周辺スキャン半径ごとの件数と最寄り設備"
+    )
     message: str = Field(..., description="PWA に表示する判定メッセージ")
     source: str = Field(
         "unknown", description="データ取得元（osm-api / overpass / unknown）"
@@ -479,7 +625,7 @@ class InfrastructureRisk(BaseModel):
     power_unknown: bool = Field(
         False,
         description=(
-            "送電線・鉄塔の有無を判定できなかった（時間切れなど）。"
+            "電力設備の有無を判定できなかった（時間切れなど）。"
             "true のとき towers_count=0 は「0件」ではなく「不明」を意味する"
         ),
     )
@@ -816,17 +962,21 @@ def _to_response(filename: str, summary: FlightSummary) -> dict[str, object]:
 
 
 def _overpass_query(lat: float, lon: float, radius: int) -> str:
-    """指定座標の周辺にある鉄塔（node）と送電線（way）を取得するクエリ。"""
+    """指定座標の周辺にある `power=*` の node / way / relation を取得する。
+
+    node と way は `geom` で形状を取得し、送電線（way）は中心からの最短距離を
+    BFF 側で計算する。relation は `center` のみ取得し、距離は概算として扱う。
+    """
 
     return (
-        "[out:json][timeout:10];\n"
+        "[out:json][timeout:6];\n"
         "(\n"
-        f'  node["power"="tower"](around:{radius},{lat:.6f},{lon:.6f});\n'
-        f'  way["power"="line"](around:{radius},{lat:.6f},{lon:.6f});\n'
+        f'  node["power"](around:{radius},{lat:.6f},{lon:.6f});\n'
+        f'  way["power"](around:{radius},{lat:.6f},{lon:.6f});\n'
         ");\n"
-        "out body;\n"
-        ">\n"
-        "out skel qt;"
+        "out tags geom;\n"
+        f'relation["power"](around:{radius},{lat:.6f},{lon:.6f});\n'
+        "out tags center;"
     )
 
 
@@ -944,7 +1094,7 @@ def _request_overpass(query: str, deadline: float) -> dict[str, Any]:
                 url,
                 data={"data": query},
                 headers={
-                    "User-Agent": f"{SERVICE_NAME}/0.4.0",
+                    "User-Agent": f"{SERVICE_NAME}/0.5.0 (power-infra-check)",
                     "Accept": "application/json",
                 },
                 timeout=_overpass_mirror_timeout(deadline, mirrors_left),
@@ -1042,10 +1192,286 @@ def _request_overpass(query: str, deadline: float) -> dict[str, Any]:
     )
 
 
-def _count_overpass_elements(payload: dict[str, Any]) -> tuple[int, int]:
-    """Overpass の elements から鉄塔と送電線を数える。"""
+_POWER_TRANSMISSION_KINDS = frozenset({"tower", "line", "portal", "catenary_mast"})
+_POWER_KIND_LABELS = {
+    "tower": "鉄塔",
+    "line": "送電線",
+    "portal": "門型",
+    "catenary_mast": "架線柱",
+    "minor_line": "配電線",
+    "pole": "電柱",
+    "substation": "変電所",
+    "plant": "発電所",
+    "generator": "発電機",
+    "other": "電力設備",
+}
+_POWER_TAG_TO_KIND = {
+    "tower": "tower",
+    "line": "line",
+    "cable": "line",
+    "portal": "portal",
+    "catenary_mast": "catenary_mast",
+    "minor_line": "minor_line",
+    "pole": "pole",
+    "substation": "substation",
+    "transformer": "substation",
+    "converter": "substation",
+    "compensator": "substation",
+    "plant": "plant",
+    "generator": "generator",
+}
 
-    elements = payload.get("elements", [])
+
+def _power_kind(tags: dict[str, Any]) -> PowerKind | None:
+    """`power=*` タグを扱う種別へ正規化する（ノイズタグは None）。"""
+
+    power = str(tags.get("power") or "").strip().lower()
+    return _POWER_TAG_TO_KIND.get(power)  # type: ignore[return-value]
+
+
+def _power_kind_label(kind: PowerKind) -> str:
+    """PWA・メッセージ用の設備種別ラベル。"""
+
+    return _POWER_KIND_LABELS.get(kind, "電力設備")
+
+
+def _power_feature_label(feature: PowerFeature) -> str:
+    """設備 1 件の表示ラベル（地中線を区別する）。"""
+
+    if feature.kind == "line" and feature.underground:
+        return "地中送電線"
+    return _power_kind_label(feature.kind)
+
+
+def _power_voltage_kv(tags: dict[str, Any]) -> float | None:
+    """`voltage` タグを kV に正規化し、複数記載時は最大値を返す。"""
+
+    raw = tags.get("voltage")
+    if raw is None:
+        return None
+    values: list[float] = []
+    for number, unit in re.findall(
+        r"(\d+(?:\.\d+)?)\s*(kv|v)?", str(raw).lower()
+    ):
+        try:
+            value = float(number)
+        except ValueError:  # pragma: no cover - 正規表現で数値に限定
+            continue
+        if unit == "kv":
+            values.append(value)
+        elif unit == "v":
+            values.append(value / 1000.0)
+        elif value >= 1000.0:
+            values.append(value / 1000.0)
+        else:
+            # 単位なしの 66 / 275 は kV とみなす（OSM の慣習）。
+            values.append(value)
+    return max(values) if values else None
+
+
+def _power_is_underground(tags: dict[str, Any]) -> bool:
+    """地中・地下の設備か。"""
+
+    location = str(tags.get("location") or "").strip().lower()
+    underground = str(tags.get("underground") or "").strip().lower()
+    return location == "underground" or underground in {"yes", "true", "1"}
+
+
+def _distance_to_coords(
+    lat: float, lon: float, coords: list[tuple[float, float]]
+) -> float | None:
+    """中心座標から座標列（点または折れ線）への最短距離（m）。"""
+
+    if not coords:
+        return None
+    points = [
+        _local_xy_m(point_lat, point_lon, lat, lon)
+        for point_lat, point_lon in coords
+    ]
+    if len(points) == 1:
+        return math.hypot(points[0][0], points[0][1])
+    return min(
+        _point_segment_distance_m(0.0, 0.0, ax, ay, bx, by)
+        for (ax, ay), (bx, by) in zip(points, points[1:])
+    )
+
+
+def _distance_to_element(
+    element: dict[str, Any], lat: float, lon: float
+) -> tuple[float, bool] | None:
+    """Overpass 要素の中心からの距離と、概算距離かどうかを返す。"""
+
+    element_type = element.get("type")
+    if element_type == "node":
+        try:
+            point_lat = float(element.get("lat"))
+            point_lon = float(element.get("lon"))
+        except (TypeError, ValueError):
+            return None
+        distance = _distance_to_coords(lat, lon, [(point_lat, point_lon)])
+        return (distance, False) if distance is not None else None
+
+    geometry = element.get("geometry")
+    if isinstance(geometry, list) and geometry:
+        coords: list[tuple[float, float]] = []
+        for point in geometry:
+            if not isinstance(point, dict):
+                continue
+            try:
+                coords.append((float(point.get("lat")), float(point.get("lon"))))
+            except (TypeError, ValueError):
+                continue
+        distance = _distance_to_coords(lat, lon, coords)
+        if distance is not None:
+            return distance, False
+
+    center = element.get("center")
+    if isinstance(center, dict):
+        try:
+            point_lat = float(center.get("lat"))
+            point_lon = float(center.get("lon"))
+        except (TypeError, ValueError):
+            return None
+        distance = _distance_to_coords(lat, lon, [(point_lat, point_lon)])
+        return (distance, True) if distance is not None else None
+    return None
+
+
+def _power_feature_from_element(
+    element: dict[str, Any], lat: float, lon: float, detail_radius: int
+) -> PowerFeature | None:
+    """Overpass 要素 1 件を PowerFeature へ変換する（対象外・座標なしは None）。"""
+
+    tags = element.get("tags")
+    if not isinstance(tags, dict):
+        return None
+    kind = _power_kind(tags)
+    if kind is None:
+        return None
+    located = _distance_to_element(element, lat, lon)
+    if located is None:
+        return None
+    distance, approx = located
+    element_type = str(element.get("type") or "node")
+    if element_type not in ("node", "way", "relation"):
+        return None
+    osm_id = element.get("id")
+    return PowerFeature(
+        kind=kind,
+        osm_type=element_type,  # type: ignore[arg-type]
+        osm_id=osm_id if isinstance(osm_id, int) else None,
+        name=str(tags.get("name") or "")[:200],
+        operator=str(tags.get("operator") or "")[:200],
+        voltage_kv=_power_voltage_kv(tags),
+        distance_m=max(0, round(distance)),
+        within_detail=distance <= detail_radius + 0.5,
+        underground=_power_is_underground(tags),
+        distance_approx=approx,
+    )
+
+
+def _power_counts(
+    features: list[PowerFeature], *, within_detail: bool
+) -> PowerCounts:
+    """設備リストの件数を数える（within_detail=True なら詳細半径内のみ）。"""
+
+    rows = [row for row in features if row.within_detail] if within_detail else features
+    counts = PowerCounts()
+    for row in rows:
+        if row.kind == "tower":
+            counts.towers += 1
+        elif row.kind == "line":
+            if row.underground:
+                counts.underground_lines += 1
+            else:
+                counts.lines += 1
+        elif row.kind == "minor_line":
+            counts.minor_lines += 1
+        elif row.kind == "pole":
+            counts.poles += 1
+        elif row.kind == "substation":
+            counts.substations += 1
+        elif row.kind == "plant":
+            counts.plants += 1
+        elif row.kind == "generator":
+            counts.generators += 1
+        else:
+            counts.other += 1
+    return counts
+
+
+def _power_risk_level(
+    features: list[PowerFeature], scan_complete: bool
+) -> PowerRiskLevel:
+    """詳細半径内の設備からリスク段階を決める。"""
+
+    detail = [row for row in features if row.within_detail]
+    if any(
+        row.kind in _POWER_TRANSMISSION_KINDS and not row.underground
+        for row in detail
+    ):
+        return "high"
+    if any(row.kind in {"minor_line", "pole"} for row in detail):
+        return "medium"
+    if any(
+        row.kind == "substation" and (row.voltage_kv or 0.0) >= 66.0
+        for row in detail
+    ):
+        return "medium"
+    if detail or features:
+        # 発電所・低圧変電所などは参考情報（周辺のみの検知も含む）。
+        return "low"
+    return "none" if scan_complete else "unknown"
+
+
+def _build_power_scan(
+    features: list[PowerFeature],
+    detail_radius: int,
+    scan_radius: int,
+    *,
+    scan_complete: bool,
+) -> PowerScan:
+    """設備リストから詳細/周辺の件数とリスクを組み立てる。"""
+
+    nearest = sorted(features, key=lambda row: row.distance_m)[:INFRA_NEAREST_LIMIT]
+    return PowerScan(
+        detail_radius_m=detail_radius,
+        scan_radius_m=scan_radius,
+        scan_complete=scan_complete,
+        risk_level=_power_risk_level(features, scan_complete),
+        within_detail=_power_counts(features, within_detail=True),
+        within_scan=_power_counts(features, within_detail=False),
+        nearest=nearest,
+    )
+
+
+def _parse_overpass_power(
+    payload: dict[str, Any],
+    lat: float,
+    lon: float,
+    detail_radius: int,
+    scan_radius: int,
+) -> PowerScan:
+    """Overpass の `power=*` 応答を詳細/周辺の PowerScan へ変換する。"""
+
+    remark = str(payload.get("remark") or "").strip()
+    if remark and ("error" in remark.lower() or "timed out" in remark.lower()):
+        # Overpass はクエリエラーでも HTTP 200 + remark を返すことがある。
+        # これを 0 件として扱うと「安全」と誤認するため、取得失敗にする。
+        logger.warning("overpass query remark: %s", remark[:200])
+        raise _overpass_error(
+            "overpass_invalid_response",
+            "Overpass API がクエリエラーを返しました。時間をおいて再試行してください。",
+            502,
+        )
+
+    if "elements" not in payload:
+        raise _overpass_error(
+            "overpass_invalid_response",
+            "周辺インフラ情報の応答形式が不正です。",
+            502,
+        )
+    elements = payload.get("elements")
     if not isinstance(elements, list):
         raise _overpass_error(
             "overpass_invalid_response",
@@ -1053,20 +1479,19 @@ def _count_overpass_elements(payload: dict[str, Any]) -> tuple[int, int]:
             502,
         )
 
-    towers_count = 0
-    lines_count = 0
+    features: list[PowerFeature] = []
     for element in elements:
         if not isinstance(element, dict):
             continue
-        tags = element.get("tags")
-        if not isinstance(tags, dict):
+        feature = _power_feature_from_element(element, lat, lon, detail_radius)
+        if feature is None:
             continue
-        power = tags.get("power")
-        if power == "tower":
-            towers_count += 1
-        elif power == "line":
-            lines_count += 1
-    return towers_count, lines_count
+        if feature.distance_m > scan_radius + 1:
+            continue
+        features.append(feature)
+    return _build_power_scan(
+        features, detail_radius, scan_radius, scan_complete=True
+    )
 
 
 def _osm_bbox(lat: float, lon: float, radius: int) -> tuple[float, float, float, float]:
@@ -1112,10 +1537,15 @@ def _point_segment_distance_m(
     return math.hypot(px - (ax + t * dx), py - (ay + t * dy))
 
 
-def _count_osm_api_elements(
-    root: ET.Element, lat: float, lon: float, radius: int
-) -> tuple[int, int]:
-    """OSM API の XML から、半径内の鉄塔と送電線を数える。"""
+def _parse_osm_api_power(
+    root: ET.Element, lat: float, lon: float, detail_radius: int
+) -> PowerScan:
+    """OSM API の XML から詳細半径内の電力設備を抽出する。
+
+    OSM API は bbox 全体を返すため、Overpass の `power=*` よりタグの網羅性は
+    高いが、周辺スキャン半径までは取得しない（呼び出し側で `scan_complete=False`
+    として「周辺は未確認」を明示する）。
+    """
 
     nodes: dict[str, tuple[float, float]] = {}
     for node in root.findall("node"):
@@ -1128,54 +1558,72 @@ def _count_osm_api_elements(
         if node_id:
             nodes[node_id] = (node_lat, node_lon)
 
-    towers_count = 0
+    features: list[PowerFeature] = []
     for node in root.findall("node"):
         tags = {tag.get("k"): tag.get("v") for tag in node.findall("tag")}
-        if tags.get("power") != "tower":
-            continue
+        kind = _power_kind(tags)
         node_id = node.get("id")
-        if not node_id or node_id not in nodes:
+        if kind is None or not node_id or node_id not in nodes:
             continue
         node_lat, node_lon = nodes[node_id]
-        x, y = _local_xy_m(node_lat, node_lon, lat, lon)
-        if math.hypot(x, y) <= radius:
-            towers_count += 1
+        distance = _distance_to_coords(lat, lon, [(node_lat, node_lon)])
+        if distance is None or distance > detail_radius + 0.5:
+            continue
+        features.append(
+            PowerFeature(
+                kind=kind,
+                osm_type="node",
+                osm_id=int(node_id) if node_id.isdigit() else None,
+                name=str(tags.get("name") or "")[:200],
+                operator=str(tags.get("operator") or "")[:200],
+                voltage_kv=_power_voltage_kv(tags),
+                distance_m=max(0, round(distance)),
+                within_detail=True,
+                underground=_power_is_underground(tags),
+            )
+        )
 
-    lines_count = 0
     for way in root.findall("way"):
         tags = {tag.get("k"): tag.get("v") for tag in way.findall("tag")}
-        if tags.get("power") != "line":
+        kind = _power_kind(tags)
+        if kind is None:
             continue
-
-        coords = []
+        coords: list[tuple[float, float]] = []
         for nd in way.findall("nd"):
             ref = nd.get("ref")
             if ref and ref in nodes:
                 coords.append(nodes[ref])
-        if not coords:
+        distance = _distance_to_coords(lat, lon, coords)
+        if distance is None or distance > detail_radius + 0.5:
             continue
-
-        points = [_local_xy_m(node_lat, node_lon, lat, lon) for node_lat, node_lon in coords]
-        if len(points) == 1:
-            hit = math.hypot(points[0][0], points[0][1]) <= radius
-        else:
-            hit = any(
-                _point_segment_distance_m(0.0, 0.0, ax, ay, bx, by) <= radius
-                for (ax, ay), (bx, by) in zip(points, points[1:])
+        way_id = way.get("id")
+        features.append(
+            PowerFeature(
+                kind=kind,
+                osm_type="way",
+                osm_id=int(way_id) if way_id and way_id.isdigit() else None,
+                name=str(tags.get("name") or "")[:200],
+                operator=str(tags.get("operator") or "")[:200],
+                voltage_kv=_power_voltage_kv(tags),
+                distance_m=max(0, round(distance)),
+                within_detail=True,
+                underground=_power_is_underground(tags),
             )
-        if hit:
-            lines_count += 1
+        )
 
-    return towers_count, lines_count
+    return _build_power_scan(
+        features, detail_radius, detail_radius, scan_complete=False
+    )
 
 
-def _fetch_osm_api_counts(
+def _fetch_osm_api_scan(
     lat: float, lon: float, radius: int, deadline: float
-) -> tuple[int, int]:
-    """公式 OSM API の bbox から鉄塔・送電線を数える。
+) -> PowerScan:
+    """公式 OSM API の bbox から詳細半径内の電力設備を取得する。
 
-    小半径では Overpass より速く安定しているため、既定の取得元として使う。
-    bbox は半径から算出し、要素は中心からの距離で絞り込む。
+    Overpass が全ミラーで失敗したときのフォールバック。bbox は詳細半径から
+    算出し、要素は中心からの距離で絞り込む。周辺スキャン半径までは取得しない
+    ため、返る PowerScan は `scan_complete=False` / `nearby_unknown=true` 相当。
     応答は市街地で数MBになるため、本文の読み取りにも総時間の上限を設ける。
     """
 
@@ -1186,7 +1634,7 @@ def _fetch_osm_api_counts(
         response = requests.get(
             url,
             headers={
-                "User-Agent": f"{SERVICE_NAME}/0.4.0",
+                "User-Agent": f"{SERVICE_NAME}/0.5.0 (power-infra-check)",
                 "Accept": "application/xml",
             },
             timeout=_bounded_timeout(deadline, *OSM_API_TIMEOUT),
@@ -1248,7 +1696,7 @@ def _fetch_osm_api_counts(
             502,
         ) from exc
 
-    return _count_osm_api_elements(root, lat, lon, radius)
+    return _parse_osm_api_power(root, lat, lon, radius)
 
 
 @app.get("/api/health")
@@ -1471,48 +1919,72 @@ async def list_flight_records(
     }
 
 
-def _infra_cache_key(lat: float, lon: float, radius: int) -> tuple[float, float, int]:
-    """キャッシュのキー。緯度・経度を小数第 3 位（約 100m）へ丸める。"""
+def _infra_scan_radius(radius: int) -> int:
+    """詳細半径に対する周辺スキャン半径を返す（最低 1km・最大 2km）。"""
+
+    return min(
+        INFRA_SCAN_MAX_RADIUS,
+        max(radius, INFRA_NEARBY_RADIUS_M),
+    )
+
+
+def _infra_cache_key(
+    lat: float, lon: float, radius: int, scan_radius: int
+) -> tuple[float, float, int, int, int]:
+    """キャッシュのキー。座標を約100mへ丸め、半径・スキャン半径・版を含める。"""
 
     return (
         round(lat, INFRA_CACHE_PRECISION),
         round(lon, INFRA_CACHE_PRECISION),
         radius,
+        scan_radius,
+        INFRA_SCHEMA_VERSION,
     )
 
 
-def _infra_cache_get(key: tuple[float, float, int]) -> tuple[int, int, str] | None:
-    """有効なキャッシュがあれば (鉄塔数, 送電線数, 取得元) を返す。"""
+def _infra_cache_get(
+    key: tuple[float, float, int, int, int],
+) -> tuple[PowerScan, str] | None:
+    """有効なキャッシュがあれば (PowerScan, 取得元) を返す。"""
 
     now = time.monotonic()
     with _INFRA_CACHE_LOCK:
         entry = _INFRA_CACHE.get(key)
         if entry is None:
             return None
-        expires_at, towers_count, lines_count, source = entry
+        expires_at, scan, source = entry
         if expires_at <= now:
             _INFRA_CACHE.pop(key, None)
             return None
     logger.info(
-        "infra cache hit: lat=%.3f lon=%.3f radius=%d ttl_left=%.0fs source=%s",
+        "infra cache hit: lat=%.3f lon=%.3f radius=%d scan=%d ttl_left=%.0fs source=%s",
         key[0],
         key[1],
         key[2],
+        key[3],
         expires_at - now,
         source,
     )
-    return towers_count, lines_count, source
+    return scan, source
 
 
 def _infra_cache_put(
-    key: tuple[float, float, int],
-    towers_count: int,
-    lines_count: int,
+    key: tuple[float, float, int, int, int],
+    scan: PowerScan,
     source: str,
 ) -> None:
-    """取得結果を TTL 付きでキャッシュする（上限超過は古い順に捨てる）。"""
+    """取得結果を TTL 付きでキャッシュする（上限超過は古い順に捨てる）。
 
-    expires_at = time.monotonic() + INFRA_CACHE_TTL_SECONDS
+    周辺スキャンが未完了（OSM API フォールバック）の結果は短い TTL にし、
+    Overpass 復帰後に早く更新できるようにする。
+    """
+
+    ttl = (
+        INFRA_CACHE_TTL_SECONDS
+        if scan.scan_complete
+        else min(INFRA_CACHE_TTL_SECONDS, INFRA_PARTIAL_CACHE_TTL_SECONDS)
+    )
+    expires_at = time.monotonic() + ttl
     with _INFRA_CACHE_LOCK:
         if len(_INFRA_CACHE) >= INFRA_CACHE_MAX_ENTRIES:
             now = time.monotonic()
@@ -1521,7 +1993,7 @@ def _infra_cache_put(
         while len(_INFRA_CACHE) >= INFRA_CACHE_MAX_ENTRIES:
             # 挿入順の先頭＝最も古いエントリから捨てる（簡易 LRU 相当）。
             _INFRA_CACHE.pop(next(iter(_INFRA_CACHE)), None)
-        _INFRA_CACHE[key] = (expires_at, towers_count, lines_count, source)
+        _INFRA_CACHE[key] = (expires_at, scan, source)
 
 
 def clear_infra_cache() -> int:
@@ -1549,48 +2021,64 @@ def _infra_error_code(exc: HTTPException) -> str:
     return "unknown"
 
 
-def _fetch_infra_once(
-    provider: str, lat: float, lon: float, radius: int, deadline: float
-) -> tuple[int, int]:
-    """指定の取得元で鉄塔・送電線の件数を取得する（同期処理）。"""
+def _fetch_power_scan_once(
+    provider: str,
+    lat: float,
+    lon: float,
+    radius: int,
+    scan_radius: int,
+    deadline: float,
+) -> PowerScan:
+    """指定の取得元で電力設備を取得する（同期処理）。"""
 
     if provider == "overpass":
-        payload = _request_overpass(_overpass_query(lat, lon, radius), deadline)
-        return _count_overpass_elements(payload)
-    return _fetch_osm_api_counts(lat, lon, radius, deadline)
+        payload = _request_overpass(
+            _overpass_query(lat, lon, scan_radius), deadline
+        )
+        return _parse_overpass_power(payload, lat, lon, radius, scan_radius)
+
+    scan = _fetch_osm_api_scan(lat, lon, radius, deadline)
+    # OSM API は詳細半径のみ取得する。scan_radius_m は「要求した周辺半径」
+    # （既定 1km）を保持する。詳細半径が要求した周辺半径以上なら全体を
+    # 走査できているため complete とし、足りない場合だけ未確認にする。
+    complete = scan_radius <= radius + 0.5
+    risk_level = scan.risk_level
+    if complete and risk_level == "unknown":
+        risk_level = "none"
+    return scan.model_copy(
+        update={
+            "scan_radius_m": scan_radius,
+            "scan_complete": complete,
+            "risk_level": risk_level,
+        }
+    )
 
 
-def _fetch_infra_counts(
+def _fetch_power_scan(
     lat: float, lon: float, radius: int, deadline: float
-) -> tuple[int, int, str, bool]:
-    """鉄塔・送電線の件数を取得する（同期処理・呼び出し側でスレッドへ逃がす）。
+) -> tuple[PowerScan, str, bool]:
+    """詳細半径＋周辺スキャン半径の電力設備を取得する（同期処理）。
 
-    半径が `OSM_API_PREFERRED_MAX_RADIUS` 以下なら、応答が速く安定している
-    公式 OSM API を先に試し、失敗時のみ Overpass へフォールバックする。
-    これを逆にすると、混雑した Overpass で十数秒待たされてから OSM API に
-    落ちるため、スマホ側で「固まった」ように見えてしまう。
+    Overpass の `power=*` を主系とし、全ミラー失敗時のみ公式 OSM API へ
+    フォールバックする。OSM API は詳細半径しか取得しないため、その結果は
+    `scan_complete=False`（周辺は未確認）として返す。
 
-    同じエリア（緯度・経度を小数第 3 位で丸めた値＋半径）の結果が
-    `INFRA_CACHE_TTL_SECONDS` 以内にあれば、外部へは問い合わせずに返す。
-    一時的な失敗（混雑・5xx・接続断）は指数バックオフで
-    `INFRA_RETRY_ATTEMPTS` 回まで再試行し、deadline に収まらない場合は
-    待たずに次の取得元へ回す。
+    同じエリア（座標を約100mに丸めた値＋詳細半径＋スキャン半径＋スキーマ版）の
+    結果がキャッシュにあれば、外部へは問い合わせずに返す。一時的な失敗は
+    指数バックオフで `INFRA_RETRY_ATTEMPTS` 回まで再試行し、deadline に
+    収まらない場合は待たずに次の取得元へ回す。
 
     Returns:
-        (鉄塔数, 送電線数, 取得元, キャッシュヒットか)。
-        取得できなければ HTTPException を投げる。
+        (PowerScan, 取得元, キャッシュヒットか)。取得できなければ HTTPException。
     """
 
-    key = _infra_cache_key(lat, lon, radius)
+    scan_radius = _infra_scan_radius(radius)
+    key = _infra_cache_key(lat, lon, radius, scan_radius)
     cached = _infra_cache_get(key)
     if cached is not None:
-        return cached[0], cached[1], cached[2], True
+        return cached[0], cached[1], True
 
-    providers = (
-        ("overpass", "osm-api")
-        if radius > OSM_API_PREFERRED_MAX_RADIUS
-        else ("osm-api", "overpass")
-    )
+    providers = ("overpass", "osm-api")
     failures: list[HTTPException] = []
 
     for provider in providers:
@@ -1603,8 +2091,8 @@ def _fetch_infra_counts(
                 )
                 break
             try:
-                towers_count, lines_count = _fetch_infra_once(
-                    provider, lat, lon, radius, deadline
+                scan = _fetch_power_scan_once(
+                    provider, lat, lon, radius, scan_radius, deadline
                 )
             except HTTPException as exc:
                 if exc.status_code not in (502, 503, 504):
@@ -1641,8 +2129,8 @@ def _fetch_infra_counts(
                 time.sleep(delay)
                 continue
 
-            _infra_cache_put(key, towers_count, lines_count, provider)
-            return towers_count, lines_count, provider, False
+            _infra_cache_put(key, scan, provider)
+            return scan, provider, False
 
     if failures:
         # 最後に失敗した取得元のエラーを PWA に返す（原因が最も具体的）。
@@ -1709,7 +2197,7 @@ def _degraded_infra_result(
     elapsed_ms = int((time.monotonic() - started) * 1000)
     message = (
         "周辺インフラと空域の確認が時間内に完了しませんでした。"
-        "送電線・鉄塔の有無と DID は判定できていません"
+        "電力設備（鉄塔・送電線・変電所など）の有無と DID は判定できていません"
         "（DIPS と現地確認で判断してください）。"
     )
     if airspace["legal_flags"]:
@@ -1730,8 +2218,19 @@ def _degraded_infra_result(
 
     return InfrastructureRisk(
         power_risk_detected=False,
+        power_risk_level="unknown",
+        power_transmission_detected=False,
+        power_facility_detected=False,
+        power_nearby_detected=None,
+        nearby_unknown=True,
         towers_count=0,
         lines_count=0,
+        power_scan=PowerScan(
+            detail_radius_m=radius,
+            scan_radius_m=_infra_scan_radius(radius),
+            scan_complete=False,
+            risk_level="unknown",
+        ),
         power_unknown=True,
         message=message,
         source="unknown",
@@ -1772,25 +2271,26 @@ async def check_infrastructure(
     lon: float = Query(..., ge=-180.0, le=180.0, description="経度"),
     radius: int = Query(300, ge=50, le=2000, description="検索半径（メートル）"),
 ) -> InfrastructureRisk:
-    """指定座標の空域（DID・空港等の周辺）と周辺の鉄塔・送電線を判定する。
+    """指定座標の空域（DID・空港等の周辺）と周辺の電力インフラを判定する。
 
-    Overpass API の `power=tower`（node）と `power=line`（way）を対象にし、
-    1 つ以上あれば `power_risk_detected=true` を返す。あわせて国土地理院
-    DID2020 タイル（404 は DID 無し）と同梱の空港データから、特定飛行の
-    下限カテゴリー（`category_min`）を求める。PWA はこの結果で特定飛行の
-    チェックボックスとカテゴリー表示を更新する。
+    詳細半径 `radius`（既定 300m）では鉄塔・送電線を安全上の要確認として扱い、
+    周辺スキャン半径（`max(1000, radius)`・上限 2000m）では変電所・発電所・
+    配電線などを参考情報として返す。`power_risk_detected` は後方互換のため
+    詳細半径内の鉄塔・送電線のみで true になり、リスク段階は
+    `power_risk_level` で返す。変電所（66kV 以上を含む）は自動で特定飛行へ
+    引き上げず、`power_facility_detected` / `power_scan` で情報提供する。
 
-    半径が `OSM_API_PREFERRED_MAX_RADIUS` 以下なら、応答が速く安定している
-    公式 OSM API を先に試し、失敗時のみ Overpass へフォールバックする。
-    これを逆にすると、混雑した Overpass で十数秒待たされてから OSM API に
-    落ちるため、スマホ側で「固まった」ように見えてしまう。
+    Overpass の `power=*` を主系とし、全ミラー失敗時のみ公式 OSM API へ
+    フォールバックする（OSM API は詳細半径のみで `nearby_unknown=true`）。
+    あわせて国土地理院 DID2020 タイルと同梱の空港データから、特定飛行の
+    下限カテゴリー（`category_min`）を求める。
 
     Note:
         同期 HTTP クライアント（requests）を使う取得処理は `asyncio.to_thread`
-        でスレッドへ逃がし、OSM 取得と DID 取得を `asyncio.wait` で並列に走らせる。
-        全体が `INFRA_TOTAL_TIMEOUT_SECONDS` を超えた場合は 504 を返さず、
-        `power_unknown` / `legal_unknown` を立てた安全側の既定値へ縮退する
-        （PWA 側が「異常なし」と誤認しないため）。
+        でスレッドへ逃がし、電力インフラ取得と DID 取得を `asyncio.wait` で
+        並列に走らせる。全体が `INFRA_TOTAL_TIMEOUT_SECONDS` を超えた場合は
+        504 を返さず、`power_unknown` / `legal_unknown` を立てた安全側の
+        既定値へ縮退する（PWA 側が「異常なし」と誤認しないため）。
     """
 
     started = time.monotonic()
@@ -1804,7 +2304,7 @@ async def check_infrastructure(
     # requests は同期 API のため、イベントループを塞がないようスレッドへ逃がす。
     # 2 つの取得は互いに独立しているので、待ち時間が重ならないよう同時に開始する。
     infra_task = asyncio.create_task(
-        asyncio.to_thread(_fetch_infra_counts, lat, lon, radius, infra_deadline)
+        asyncio.to_thread(_fetch_power_scan, lat, lon, radius, infra_deadline)
     )
     did_task = asyncio.create_task(
         asyncio.to_thread(_fetch_did_result, lat, lon, did_deadline)
@@ -1827,17 +2327,16 @@ async def check_infrastructure(
             logger.exception("DID check failed unexpectedly")
             is_did, did_note = None, legal.DID_NOTE_UNKNOWN
 
-    # インフラ（送電線・鉄塔）。取得元が特定できている失敗は従来どおりエラーを返し、
+    # インフラ（電力設備）。取得元が特定できている失敗は従来どおりエラーを返し、
     # 応答が返らないまま時間切れになった場合だけ安全側の既定値へ縮退する。
-    towers_count = 0
-    lines_count = 0
+    power_scan: PowerScan | None = None
     source = "unknown"
     infra_cached = False
     if infra_task in done:
         try:
-            towers_count, lines_count, source, infra_cached = infra_task.result()
+            power_scan, source, infra_cached = infra_task.result()
         except asyncio.CancelledError:  # pragma: no cover - 打ち切り時の競合
-            towers_count, lines_count, source, infra_cached = 0, 0, "unknown", False
+            power_scan, source, infra_cached = None, "unknown", False
         except HTTPException:
             raise
         except Exception as exc:  # pragma: no cover - 想定外の失敗
@@ -1848,12 +2347,37 @@ async def check_infrastructure(
                 502,
             ) from exc
 
-    if source == "unknown":
+    if source == "unknown" or power_scan is None:
         return _degraded_infra_result(
             lat, lon, radius, is_did, did_note, started, sun_times
         )
 
+    towers_count = power_scan.within_detail.towers
+    lines_count = power_scan.within_detail.lines
     power_risk_detected = towers_count > 0 or lines_count > 0
+    power_transmission_detected = power_scan.risk_level == "high"
+    power_facility_detected = any(
+        getattr(power_scan.within_detail, key) > 0
+        for key in ("substations", "plants", "generators")
+    )
+    scan_total = sum(
+        getattr(power_scan.within_scan, key)
+        for key in (
+            "towers",
+            "lines",
+            "underground_lines",
+            "minor_lines",
+            "poles",
+            "substations",
+            "plants",
+            "generators",
+            "other",
+        )
+    )
+    nearby_unknown = not power_scan.scan_complete
+    power_nearby_detected: bool | None = (
+        scan_total > 0 if power_scan.scan_complete else (True if scan_total > 0 else None)
+    )
 
     airspace = legal.judge_airspace(lat, lon, is_did)
     airport = airspace["airport"]
@@ -1888,29 +2412,108 @@ async def check_infrastructure(
             "（進入表面等の可能性があるため DIPS で確認してください）"
         )
 
-    if power_risk_detected:
+    detail_counts = power_scan.within_detail
+    scan_radius = power_scan.scan_radius_m
+    if power_scan.risk_level == "high":
+        if towers_count > 0 or lines_count > 0:
+            infra_note = (
+                f"半径{radius}m以内に鉄塔{towers_count}基・送電線{lines_count}件を検知しました。"
+                "飛行前に離隔距離・電磁干渉・緊急時の退避経路を確認してください。"
+            )
+        else:
+            infra_note = (
+                f"半径{radius}m以内に高リスクの送電設備（門型・架線柱など）を検知しました。"
+                "飛行前に離隔距離・電磁干渉・緊急時の退避経路を確認してください。"
+            )
+    elif power_scan.risk_level == "medium":
+        parts: list[str] = []
+        if detail_counts.substations:
+            parts.append(f"変電所{detail_counts.substations}件")
+        if detail_counts.minor_lines:
+            parts.append(f"配電線{detail_counts.minor_lines}件")
+        if detail_counts.poles:
+            parts.append(f"電柱{detail_counts.poles}件")
+        if detail_counts.generators:
+            parts.append(f"発電機{detail_counts.generators}件")
+        if detail_counts.plants:
+            parts.append(f"発電所{detail_counts.plants}件")
         infra_note = (
-            f"半径{radius}m以内に鉄塔{towers_count}基・送電線{lines_count}件を検知しました。"
-            "飛行前に離隔距離・電磁干渉・緊急時の退避経路を確認してください。"
+            f"半径{radius}m以内に{'・'.join(parts) or '電力設備'}を検知しました（参考）。"
+            "高圧設備の可能性があるため、飛行前に現地で離隔距離と電磁干渉を確認してください。"
+            "法令上の特定飛行には自動で引き上げていません。"
+        )
+    elif power_scan.risk_level == "low":
+        if power_facility_detected:
+            parts = []
+            if detail_counts.substations:
+                parts.append(f"変電所{detail_counts.substations}件")
+            if detail_counts.plants:
+                parts.append(f"発電所{detail_counts.plants}件")
+            if detail_counts.generators:
+                parts.append(f"発電機{detail_counts.generators}件")
+            infra_note = (
+                f"半径{radius}m以内に{'・'.join(parts) or '電力設備'}を検知しました（参考）。"
+                "鉄塔・送電線ではないため安全フラグには反映していませんが、"
+                "現地で設備の高さ・離隔距離を確認してください。"
+            )
+        else:
+            nearest = power_scan.nearest[0] if power_scan.nearest else None
+            if nearest is not None:
+                voltage = (
+                    f"・約{nearest.voltage_kv:g}kV"
+                    if nearest.voltage_kv is not None
+                    else ""
+                )
+                if nearest.within_detail:
+                    infra_note = (
+                        f"半径{radius}m以内に{_power_feature_label(nearest)}"
+                        f"（約{nearest.distance_m}m{voltage}）があります（参考）。"
+                        "地中・地下設備などのため高リスクの送電設備からは除外しています。"
+                        "飛行前に現地で設備の位置・高さを確認してください。"
+                    )
+                else:
+                    infra_note = (
+                        f"詳細半径{radius}m以内に鉄塔・送電線はありませんが、"
+                        f"半径{scan_radius}m以内に{_power_feature_label(nearest)}"
+                        f"（約{nearest.distance_m}m{voltage}）があります（参考）。"
+                        "飛行前に現地で高さ・離隔距離を確認してください。"
+                    )
+            else:
+                infra_note = (
+                    f"半径{scan_radius}m以内に電力設備を検知しました（参考）。"
+                    "飛行前に現地で高さ・離隔距離を確認してください。"
+                )
+    elif power_scan.risk_level == "none":
+        infra_note = (
+            f"OSM上は半径{scan_radius}m以内に電力設備の登録が0件でした"
+            "（配電線・架空線・電柱・建物・車両などは未確認）"
         )
     else:
         infra_note = (
-            f"OSM上は半径{radius}m以内に鉄塔・送電線の登録が0件でした"
-            "（配電線・架空線・電柱・建物・車両などは未確認）"
+            f"OSM上は半径{radius}m以内に鉄塔・送電線の登録が0件でしたが、"
+            f"周辺{scan_radius}mは未確認です"
+            "（OSMの電力設備マッピングは完全ではないため、現地確認が必要です）"
         )
 
     message = f"{airspace_note}。{infra_note}"
     elapsed_ms = int((time.monotonic() - started) * 1000)
 
     logger.info(
-        "check-infrastructure: lat=%.6f lon=%.6f radius=%d towers=%d lines=%d "
+        "check-infrastructure: lat=%.6f lon=%.6f radius=%d scan=%d risk=%s "
+        "towers=%d lines=%d transmission=%s facility=%s nearby=%s nearby_unknown=%s "
         "source=%s did=%s airport=%s distance_m=%s category=%s basis=%s "
         "cached=%s night=%s twilight=%s sunrise=%s sunset=%s elapsed_ms=%d",
         lat,
         lon,
         radius,
+        scan_radius,
+        power_scan.risk_level,
         towers_count,
         lines_count,
+        power_transmission_detected,
+        power_facility_detected,
+        power_nearby_detected,
+        nearby_unknown,
         source,
         is_did,
         airport["icao"] if airport else "-",
@@ -1927,8 +2530,15 @@ async def check_infrastructure(
 
     return InfrastructureRisk(
         power_risk_detected=power_risk_detected,
+        power_risk_level=power_scan.risk_level,
+        power_transmission_detected=power_transmission_detected,
+        power_facility_detected=power_facility_detected,
+        power_nearby_detected=power_nearby_detected,
+        nearby_unknown=nearby_unknown,
         towers_count=towers_count,
         lines_count=lines_count,
+        power_scan=power_scan,
+        power_unknown=False,
         message=message,
         source=source,
         cached=infra_cached,
@@ -3340,16 +3950,36 @@ class DiagnoseRegulations(BaseModel):
 
 
 class DiagnoseInfrastructure(BaseModel):
-    """周辺インフラ（送電線・鉄塔）と空域（DID・空港）のチェック結果。"""
+    """周辺インフラ（電力設備）と空域（DID・空港）のチェック結果。"""
 
     power_risk_detected: bool = Field(False, description="鉄塔・送電線を検出したか")
+    power_risk_level: str = Field(
+        "",
+        max_length=16,
+        description="high / medium / low / none / unknown",
+    )
+    power_transmission_detected: bool = Field(
+        False, description="高リスクの送電設備を検出したか"
+    )
+    power_facility_detected: bool = Field(
+        False, description="変電所・発電所・発電機を検出したか"
+    )
+    power_nearby_detected: bool | None = Field(
+        None, description="周辺スキャン半径内に電力設備があれば true"
+    )
+    nearby_unknown: bool = Field(
+        False, description="周辺スキャン半径を走査できなかったか"
+    )
     power_unknown: bool = Field(
         False,
-        description="送電線・鉄塔の有無を判定できなかった（時間切れなど）",
+        description="電力設備の有無を判定できなかった（時間切れなど）",
     )
-    towers_count: int = Field(0, ge=0, description="鉄塔数")
-    lines_count: int = Field(0, ge=0, description="送電線数")
-    message: str = Field("", max_length=300, description="判定メッセージ")
+    towers_count: int = Field(0, ge=0, description="詳細半径内の鉄塔数")
+    lines_count: int = Field(0, ge=0, description="詳細半径内の送電線数")
+    power_scan: PowerScan | None = Field(
+        None, description="詳細半径・周辺スキャン半径ごとの件数と最寄り設備"
+    )
+    message: str = Field("", max_length=600, description="判定メッセージ")
     source: str = Field("", max_length=32, description="取得元（osm-api / overpass）")
     is_did: bool | None = Field(None, description="DID 内なら true、判定不能なら null")
     is_airport_vicinity: bool = Field(False, description="空港等の周辺なら true")
@@ -3544,16 +4174,30 @@ def _build_diagnosis_prompt(req: DiagnoseRequest, has_image: bool) -> str:
         infra = req.infrastructure
         if infra.power_unknown:
             infra_summary = "判定不能（配電線・電柱等は現地確認が必要）"
-        elif infra.power_risk_detected:
-            infra_summary = "リスクあり"
+        elif infra.power_risk_level == "high" or infra.power_risk_detected:
+            infra_summary = "高リスク（鉄塔・送電線）"
+        elif infra.power_risk_level == "medium":
+            infra_summary = "中リスク（変電所・配電線など／参考）"
+        elif infra.power_risk_level == "low":
+            infra_summary = "参考情報（周辺に電力設備）"
+        elif infra.power_risk_level == "none":
+            infra_summary = "OSM上は0件（配電線・架空線・電柱等は未確認）"
         elif infra.towers_count == 0 and infra.lines_count == 0:
             infra_summary = "OSM上は0件（配電線・架空線・電柱等は未確認）"
         else:
             infra_summary = "リスクあり"
+        nearby_scan_summary = None
+        if infra.power_risk_level:
+            nearby_scan_summary = (
+                "未確認（詳細半径のみ）" if infra.nearby_unknown else "確認済み"
+            )
         lines += [
             _ai_line("周辺インフラ", infra_summary),
             _ai_line("鉄塔数", infra.towers_count, "件"),
             _ai_line("送電線数", infra.lines_count, "件"),
+            _ai_line("リスク段階", infra.power_risk_level),
+            _ai_line("変電所・発電所", infra.power_facility_detected),
+            _ai_line("周辺1kmの走査", nearby_scan_summary),
             _ai_line("インフラ判定", infra.message),
             _ai_line(
                 "空域の特定飛行判定",

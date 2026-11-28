@@ -158,6 +158,63 @@ class DiagnoseEndpointTest(unittest.TestCase):
         self.assertIn("位置の精度: 住所検索の結果が入力住所と一致していません。", prompt)
         self.assertIn("地上・周辺リスクの注意: 第三者の物件から30m以上", prompt)
 
+    def test_new_power_scan_fields_are_accepted_and_reflected(self) -> None:
+        captured: dict = {}
+
+        def fake_gemini(prompt, image_base64, image_mime_type):
+            captured["prompt"] = prompt
+            return "・総合判断: 変電所のため現地確認が必要です。"
+
+        payload = dict(BASE_PAYLOAD)
+        payload["infrastructure"] = {
+            "power_risk_detected": False,
+            "power_risk_level": "medium",
+            "power_transmission_detected": False,
+            "power_facility_detected": True,
+            "power_nearby_detected": True,
+            "nearby_unknown": False,
+            "power_unknown": False,
+            "towers_count": 0,
+            "lines_count": 0,
+            "power_scan": {
+                "detail_radius_m": 300,
+                "scan_radius_m": 1000,
+                "scan_complete": True,
+                "risk_level": "medium",
+                "within_detail": {
+                    "substations": 1,
+                    "generators": 1,
+                },
+                "within_scan": {
+                    "towers": 1,
+                    "substations": 1,
+                    "generators": 2,
+                },
+                "nearest": [
+                    {
+                        "kind": "substation",
+                        "osm_type": "node",
+                        "distance_m": 149,
+                        "within_detail": True,
+                        "voltage_kv": 66.0,
+                    }
+                ],
+            },
+            "message": "半径300m以内に変電所1件を検知しました（参考）。",
+            "source": "overpass",
+        }
+
+        with patch.object(main, "GEMINI_API_KEY", "test-key"), \
+                patch.object(main, "_request_gemini_text", side_effect=fake_gemini):
+            response = client.post("/api/diagnose", json=payload)
+
+        self.assertEqual(response.status_code, 200, response.text)
+        prompt = captured["prompt"]
+        self.assertIn("周辺インフラ: 中リスク", prompt)
+        self.assertIn("リスク段階: medium", prompt)
+        self.assertIn("変電所・発電所: あり", prompt)
+        self.assertIn("周辺1kmの走査: 確認済み", prompt)
+
     def test_zero_power_counts_are_not_reported_as_no_anomaly(self) -> None:
         captured: dict = {}
 
