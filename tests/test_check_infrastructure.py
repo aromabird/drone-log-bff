@@ -159,6 +159,11 @@ class CheckInfrastructureTests(unittest.TestCase):
         self.assertEqual(body["legal_flags"], [])
         self.assertFalse(body["is_airport_vicinity"])
         self.assertIn("カテゴリーⅠ", body["message"])
+        # 0 件を「異常なし」と断定しない（配電線・電柱などは OSM に無い）。
+        self.assertIn("登録が0件", body["message"])
+        self.assertNotIn("異常なし", body["message"])
+        self.assertIn("30m", body["ground_risk_note"])
+        self.assertIn("ストリートビュー", body["ground_risk_note"])
 
     def test_airport_vicinity_is_category_iia(self) -> None:
         response = self._get_airspace(False, 35.5494, 139.7798)
@@ -277,6 +282,7 @@ class CheckInfrastructureTests(unittest.TestCase):
         self.assertTrue(body["legal_unknown"])
         self.assertIsNone(body["is_did"])
         self.assertIn("DIPS", body["message"])
+        self.assertIn("30m", body["ground_risk_note"])
         # 時間切れの縮退でも日の出・日の入りは返す（ローカル計算のため）。
         self.assertEqual(
             set(body["sun_times"]),

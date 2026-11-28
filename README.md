@@ -12,7 +12,9 @@ PWA がそのまま使える飛行サマリー JSON を返します。
 `GET /api/check-infrastructure` では、指定座標の周辺にある送電線・鉄塔を
 Overpass API（OpenStreetMap）から取得し、あわせて国土地理院 DID2020 タイル
 （人口集中地区）と同梱の空港データ（OurAirports）から空域を判定して、
-PWA のリスク判定・特定飛行区分用 JSON を返します。
+PWA のリスク判定・特定飛行区分用 JSON を返します。空域（法令）の判定と地上・周辺リスク
+（30m 距離・配電線・電柱など）は分離し、OSM 上の鉄塔・送電線が 0 件でも「異常なし」とは
+断定せず、`ground_risk_note` に現地・ストリートビューでの確認事項を返します。
 
 `GET /api/reverse-geocode` では、指定座標の日本の住所を Google Maps Geocoding API
 から取得し、「日本、〒…」を除いた住所文字列を返します。キーは BFF の `.env` だけで
@@ -329,6 +331,9 @@ curl -sS "http://127.0.0.1:8000/api/flight-records?status=pre_flight_ready"
     `power_unknown=true`（鉄塔・送電線は「0 件」ではなく「不明」）、`legal_unknown=true`（DID 判定不能）を
     立て、PWA は「異常なし」ではなく「判定不能」と表示します。空港周辺は同梱データから判定できるため、
     時間切れでも `legal_flags` / `category_min` に反映します。
+  - 正常に 0 件だった場合も「異常なし」とは返さず、
+    「OSM上は半径300m以内に鉄塔・送電線の登録が0件でした（配電線・架空線・電柱・建物・車両などは未確認）」
+    と返します。空域と地上リスクは別物であることを `ground_risk_note` で明示します。
   - PWA 側は 12 秒で打ち切り、無応答時は 10 秒で 1 回だけ自動再試行します（実機 5G の余裕を確保）。
   - PWA は `legal_flags` を特定飛行10項目へ **追加のみ** 反映し（解除はしない）、`is_did=true` のときは
     「人または物件から30m未満」も併せて ON にします。`category_min` は
@@ -348,7 +353,8 @@ curl -sS "http://127.0.0.1:8000/api/flight-records?status=pre_flight_ready"
   },
   "towers_count": 0,
   "lines_count": 0,
-  "message": "人口集中地区（DID）の上空のため特定飛行に該当します（カテゴリーⅡB以上）。周辺インフラ（送電線・鉄塔）の異常なし",
+  "message": "人口集中地区（DID）の上空のため特定飛行に該当します（カテゴリーⅡB以上）。OSM上は半径300m以内に鉄塔・送電線の登録が0件でした（配電線・架空線・電柱・建物・車両などは未確認）",
+  "ground_risk_note": "自動判定は空域（DID・空港等）とOSM上の鉄塔・送電線のみです。建物・家屋・道路・電柱・配電線・架空線・人・車両など第三者の物件に近接する場合は、30m未満の飛行にならないよう離隔距離・立入管理措置・許可承認を確認してください。ストリートビューは撮影時期が古い場合があるため、現地目視も必要です。",
   "source": "osm-api",
   "elapsed_ms": 2265,
   "is_did": true,
@@ -393,6 +399,7 @@ curl -sS "http://127.0.0.1:8000/api/flight-records?status=pre_flight_ready"
 | `category_min` / `category_label` | 空域から決まる下限カテゴリー（`IIA` は空港周辺、`IIB` は DID 等） |
 | `legal_unknown` | `true` のときは DID を判定できていない（DIPS での確認が必要） |
 | `power_unknown` | `true` のときは送電線・鉄塔を判定できていない。`towers_count=0` は「0 件」ではなく「不明」 |
+| `ground_risk_note` | 地上・周辺リスク（30m 距離・配電線・電柱・建物・人・車両など）の注意書き。空域判定とは別に現地・ストリートビュー確認が必要な旨 |
 | `cached` | `true` のときは同じエリア（約 100m 単位＋半径）のキャッシュを返した。`source` / 件数は前回取得した実データ |
 | `sun_times` | 日の出・日の入り（`HH:MM`・JST）と夜間・薄明の判定。`astral` による**ローカル計算**（外部通信なし） |
 
@@ -750,7 +757,8 @@ Excel は `io.BytesIO` 上で生成し、レスポンス後はディスクに残
     "duration_min": 20,
     "purpose": "橋梁点検の空撮",
     "specific_flags": ["DID", "150m", "目視外"],
-    "has_clear_zone": true
+    "has_clear_zone": true,
+    "location_note": "住所検索の代表点です（番地・建物の中心とは限りません）。実際の離陸地点とずれる場合があります。"
   },
   "weather": {
     "text": "晴れ", "temperature": 18.5, "humidity": 55.0,
@@ -761,7 +769,8 @@ Excel は `io.BytesIO` 上で生成し、レスポンス後はディスクに残
   "regulations": { "is_did": true, "note": "DID内", "source": "国土地理院 DID2020" },
   "infrastructure": {
     "power_risk_detected": true, "towers_count": 2, "lines_count": 3,
-    "message": "鉄塔2件・送電線3件", "source": "osm-api"
+    "message": "鉄塔2件・送電線3件", "source": "osm-api",
+    "ground_risk_note": "第三者の物件から30m以上離れているか、配電線・電柱を確認してください。"
   },
   "drone": {
     "model_name": "DJI Mavic 3 Enterprise", "maker": "DJI",
@@ -778,8 +787,13 @@ Excel は `io.BytesIO` 上で生成し、レスポンス後はディスクに残
 `image_base64`（data URI 可）と `image_mime_type`（`image/jpeg` / `image/png` /
 `image/webp`）を指定します。写真は長辺 1200px、地図は 2 倍解像度の JPEG を想定し、
 base64 で 8MB を超える入力は拒否します。`source="map"` では「地図から読み取れる
-地形・道路・河川・建物密集・鉄塔/送電線」に触れ、人物・車両・距離は断定しないよう
-プロンプトを切り替えます。
+地形・道路・河川・建物密集・鉄塔/送電線・電柱・離着陸に使える空地」に触れ、
+地図の解像度限界（配電線・電柱・人物・車両は写らない場合がある）を添え、
+ストリートビュー・現地確認を促すようプロンプトを切り替えます。
+診断文は **250〜350 文字・箇条書き 4〜5 行**を目安にし、空域（法令）と地上・周辺リスク
+（第三者から 30m 以上か、配電線・架空線・電柱、歩行者・車両、離着陸・緊急着陸スペース、
+退避経路）を分けて確認するよう指示します。`flight.location_note`（座標の精度）と
+`infrastructure.ground_risk_note`（30m 距離などの注意）もプロンプトに含めます。
 
 レスポンス:
 

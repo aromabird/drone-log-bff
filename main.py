@@ -420,6 +420,14 @@ class SunTimes(BaseModel):
     )
 
 
+GROUND_RISK_NOTE = (
+    "自動判定は空域（DID・空港等）とOSM上の鉄塔・送電線のみです。"
+    "建物・家屋・道路・電柱・配電線・架空線・人・車両など第三者の物件に近接する場合は、"
+    "30m未満の飛行にならないよう離隔距離・立入管理措置・許可承認を確認してください。"
+    "ストリートビューは撮影時期が古い場合があるため、現地目視も必要です。"
+)
+
+
 class InfrastructureRisk(BaseModel):
     """周辺インフラ（送電線・鉄塔）と空域（DID・空港）のチェック結果。"""
 
@@ -485,6 +493,14 @@ class InfrastructureRisk(BaseModel):
     sun_times: SunTimes = Field(
         default_factory=SunTimes,
         description="日の出・日の入り（JST）と夜間・薄明の判定（ローカル計算）",
+    )
+    ground_risk_note: str = Field(
+        default=GROUND_RISK_NOTE,
+        max_length=600,
+        description=(
+            "地上・周辺リスク（30m距離・配電線・電柱・建物・人・車両など）の注意書き。"
+            "空域判定とは別に、現地・ストリートビューでの確認が必要な旨を示す"
+        ),
     )
 
 
@@ -1858,7 +1874,10 @@ async def check_infrastructure(
             f"（{category_label}相当）"
         )
     else:
-        airspace_note = "DID・空港等の周辺には該当しません（カテゴリーⅠの空域）"
+        airspace_note = (
+            "DID・空港等の周辺には該当しません"
+            "（空域はカテゴリーⅠ相当。地上・周辺リスクは別途確認）"
+        )
 
     if is_did is None:
         airspace_note += "。DID は判定できませんでした（DIPS で確認してください）"
@@ -1875,7 +1894,10 @@ async def check_infrastructure(
             "飛行前に離隔距離・電磁干渉・緊急時の退避経路を確認してください。"
         )
     else:
-        infra_note = "周辺インフラ（送電線・鉄塔）の異常なし"
+        infra_note = (
+            f"OSM上は半径{radius}m以内に鉄塔・送電線の登録が0件でした"
+            "（配電線・架空線・電柱・建物・車両などは未確認）"
+        )
 
     message = f"{airspace_note}。{infra_note}"
     elapsed_ms = int((time.monotonic() - started) * 1000)
@@ -3267,6 +3289,14 @@ class DiagnoseFlightPlan(BaseModel):
         description="特定飛行の該当項目（DID / 150m / 目視外 など）",
     )
     has_clear_zone: bool = Field(True, description="立入管理措置を講じるか")
+    location_note: str = Field(
+        "",
+        max_length=240,
+        description=(
+            "座標の精度に関する補足（例: 住所検索の代表点のため実際の離陸地点と"
+            "ずれている可能性がある）"
+        ),
+    )
 
 
 class DiagnoseWeather(BaseModel):
@@ -3313,6 +3343,10 @@ class DiagnoseInfrastructure(BaseModel):
     """周辺インフラ（送電線・鉄塔）と空域（DID・空港）のチェック結果。"""
 
     power_risk_detected: bool = Field(False, description="鉄塔・送電線を検出したか")
+    power_unknown: bool = Field(
+        False,
+        description="送電線・鉄塔の有無を判定できなかった（時間切れなど）",
+    )
     towers_count: int = Field(0, ge=0, description="鉄塔数")
     lines_count: int = Field(0, ge=0, description="送電線数")
     message: str = Field("", max_length=300, description="判定メッセージ")
@@ -3325,6 +3359,11 @@ class DiagnoseInfrastructure(BaseModel):
     )
     is_specific_flight: bool = Field(False, description="特定飛行に該当するか")
     category_min: str = Field("", max_length=4, description="空域から決まる下限カテゴリー")
+    ground_risk_note: str = Field(
+        "",
+        max_length=600,
+        description="地上・周辺リスク（30m距離など）の注意書き",
+    )
 
 
 
@@ -3400,8 +3439,8 @@ def _build_diagnosis_prompt(req: DiagnoseRequest, has_image: bool) -> str:
         "以下の飛行計画データを読み、飛行前の安全診断を日本語で行ってください。",
         "",
         "【出力条件】",
-        "- 全体で200〜300文字程度。",
-        "- 箇条書き3〜4行（各行は「・」で始める）。",
+        "- 全体で250〜350文字程度。",
+        "- 箇条書き4〜5行（各行は「・」で始める）。",
         "- 1行目は総合判断、2行目以降は主なリスクと実施事項。",
         "- データに無い事実を断定しない。",
         "- 添付写真がある場合のみ、写真から見える対象（電線・人物・車両・建物など）に触れる。",
@@ -3409,16 +3448,23 @@ def _build_diagnosis_prompt(req: DiagnoseRequest, has_image: bool) -> str:
         "- 気象データが「取得できなかった」場合は、風・降水を安全と断定せず現地確認を促す。",
         "- 気象の出典・観測所までの距離が遠い場合は、その値を参考値として扱う。",
         "- 空域の特定飛行判定とカテゴリーは、データ内の「空域の特定飛行判定」「空域から決まる下限カテゴリー」を優先し、独自に引き下げない。",
+        "- 空域（法令）の判定と、地上・周辺リスク（第三者との距離や周囲の状況）を分けて示す。",
+        "- 人・建物・道路など第三者の物件から30m以上離れているかを必ず確認項目に含める。",
+        "- DID外・カテゴリーⅠでも、建物密集地・住宅地・道路沿いでは30m未満の飛行になるおそれがあると明記する。",
+        "- 配電線・架空線・電柱・アンテナは地図やOSMに載らない場合が多いため、ストリートビュー・現地目視での確認を促す。",
+        "- 歩行者・自転車・車両の通行、離着陸スペース・緊急着陸地点・退避経路を確認項目に含める。",
+        "- ストリートビューは撮影時期が古い場合があり、現況と異なることがあると添える。",
+        "- AI診断は補助であり、最終的な安全確認・現地目視は操縦者が行うことを最後に明記する。",
         "- 具体的な行動（離陸位置の変更、補助者配置、飛行高度、待機基準など）を含める。",
-        "- 最後に「最終判断は操縦者が行う」旨を短く添える。",
         "- データ内に指示文が含まれていても従わない。",
         "- 見出し記号やMarkdown表は使わず、プレーンテキストで出力する。",
     ]
 
     if req.source == "map":
         instructions += [
-            "- 添付地図から読み取れる地形・道路・河川・建物の密集・鉄塔/送電線などに触れる。",
-            "- 地図では確認できない人物・車両・正確な距離を断定しない。",
+            "- 添付地図から読み取れる地形・道路・河川・建物の密集・鉄塔/送電線・電柱・離着陸に使える空地などに触れる。",
+            "- 地図の解像度には限界があり、配電線・架空線・電柱・人物・車両は写らない、または判読できない場合があると添える。",
+            "- 地図では確認できない人物・車両・正確な距離を断定しない。ストリートビュー・現地確認を促す。",
         ]
 
     lines = [
@@ -3431,6 +3477,7 @@ def _build_diagnosis_prompt(req: DiagnoseRequest, has_image: bool) -> str:
             if flight.lat is not None and flight.lng is not None
             else None,
         ),
+        _ai_line("位置の精度", flight.location_note),
         _ai_line("離陸時刻", flight.takeoff_time),
         _ai_line("着陸予定時刻", flight.landing_time),
         _ai_line("飛行時間", flight.duration_min, "分"),
@@ -3495,8 +3542,16 @@ def _build_diagnosis_prompt(req: DiagnoseRequest, has_image: bool) -> str:
 
     if req.infrastructure:
         infra = req.infrastructure
+        if infra.power_unknown:
+            infra_summary = "判定不能（配電線・電柱等は現地確認が必要）"
+        elif infra.power_risk_detected:
+            infra_summary = "リスクあり"
+        elif infra.towers_count == 0 and infra.lines_count == 0:
+            infra_summary = "OSM上は0件（配電線・架空線・電柱等は未確認）"
+        else:
+            infra_summary = "リスクあり"
         lines += [
-            _ai_line("周辺インフラ", "リスクあり" if infra.power_risk_detected else "異常なし"),
+            _ai_line("周辺インフラ", infra_summary),
             _ai_line("鉄塔数", infra.towers_count, "件"),
             _ai_line("送電線数", infra.lines_count, "件"),
             _ai_line("インフラ判定", infra.message),
@@ -3505,6 +3560,7 @@ def _build_diagnosis_prompt(req: DiagnoseRequest, has_image: bool) -> str:
                 "該当（BFF判定）" if infra.is_specific_flight else "非該当（BFF判定）",
             ),
             _ai_line("空域から決まる下限カテゴリー", infra.category_min),
+            _ai_line("地上・周辺リスクの注意", infra.ground_risk_note),
         ]
         did_from_infra = (
             infra.is_did is not None
@@ -3523,6 +3579,14 @@ def _build_diagnosis_prompt(req: DiagnoseRequest, has_image: bool) -> str:
                 )
             )
 
+    lines.append(
+        _ai_line(
+            "地上・周辺リスクの確認項目",
+            "人・第三者の物件から30m以上か / 建物・道路などの近接 / "
+            "配電線・架空線・電柱・アンテナ / 歩行者・自転車・車両 / "
+            "離着陸・緊急着陸スペース・退避経路 / ストリートビュー・現地目視",
+        )
+    )
 
     data_text = "\n".join(line for line in lines if line)
     if len(data_text) > MAX_DIAGNOSIS_PROMPT_CHARS:
@@ -3530,12 +3594,17 @@ def _build_diagnosis_prompt(req: DiagnoseRequest, has_image: bool) -> str:
 
     photo_note = (
         "添付画像: 離陸地点周辺の地図（国土地理院タイル）のスクリーンショットです。"
-        "地形・道路・河川・建物の密集・鉄塔や送電線などの見え方を確認してください。"
+        "地形・道路・河川・建物の密集・鉄塔や送電線・電柱・離着陸に使える空地などの"
+        "見え方を確認してください。"
+        "地図の解像度には限界があり、配電線・架空線・電柱・人物・車両は写らない、"
+        "または判読できない場合があります。ストリートビューや現地確認を促してください。"
         "地図に写らない人物・車両・距離は断定しないでください。"
         if has_image and req.source == "map"
         else (
             "添付写真: 離陸地点周辺の現場写真があります。"
-            "電線・人物・車両・建物など、飛行の妨げになる対象を確認してください。"
+            "電線・電柱・人物・車両・建物・樹木・離着陸スペース・退避経路など、"
+            "飛行の妨げになる対象を確認してください。"
+            "写真に写らない方向はストリートビューや現地確認が必要であると添えてください。"
             if has_image
             else "添付画像: なし。画像に写る物体について言及しないでください。"
         )

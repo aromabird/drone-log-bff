@@ -127,6 +127,61 @@ class DiagnoseEndpointTest(unittest.TestCase):
         self.assertIn("DID判定: DID内", captured["prompt"])
         self.assertIn("鉄塔数: 2件", captured["prompt"])
         self.assertIn("添付画像: なし", captured["prompt"])
+        # 地上・周辺リスク（30m距離・配電線・ストリートビュー）の確認を必ず含める。
+        self.assertIn("30m", captured["prompt"])
+        self.assertIn("配電線", captured["prompt"])
+        self.assertIn("ストリートビュー", captured["prompt"])
+        self.assertIn("離着陸", captured["prompt"])
+        self.assertIn("AI診断は補助", captured["prompt"])
+
+    def test_ground_risk_and_location_note_are_reflected(self) -> None:
+        captured: dict = {}
+
+        def fake_gemini(prompt, image_base64, image_mime_type):
+            captured["prompt"] = prompt
+            return "・総合判断: 現地確認が必要です。"
+
+        payload = dict(BASE_PAYLOAD)
+        payload["flight"] = dict(BASE_PAYLOAD["flight"])
+        payload["flight"]["location_note"] = "住所検索の結果が入力住所と一致していません。"
+        payload["infrastructure"] = dict(BASE_PAYLOAD["infrastructure"])
+        payload["infrastructure"]["ground_risk_note"] = (
+            "第三者の物件から30m以上離れているか、配電線・電柱を確認してください。"
+        )
+
+        with patch.object(main, "GEMINI_API_KEY", "test-key"), \
+                patch.object(main, "_request_gemini_text", side_effect=fake_gemini):
+            response = client.post("/api/diagnose", json=payload)
+
+        self.assertEqual(response.status_code, 200, response.text)
+        prompt = captured["prompt"]
+        self.assertIn("位置の精度: 住所検索の結果が入力住所と一致していません。", prompt)
+        self.assertIn("地上・周辺リスクの注意: 第三者の物件から30m以上", prompt)
+
+    def test_zero_power_counts_are_not_reported_as_no_anomaly(self) -> None:
+        captured: dict = {}
+
+        def fake_gemini(prompt, image_base64, image_mime_type):
+            captured["prompt"] = prompt
+            return "・総合判断: 現地確認が必要です。"
+
+        payload = dict(BASE_PAYLOAD)
+        payload["infrastructure"] = {
+            "power_risk_detected": False,
+            "towers_count": 0,
+            "lines_count": 0,
+            "message": "OSM上は半径300m以内に鉄塔・送電線の登録が0件でした。",
+            "source": "osm-api",
+        }
+
+        with patch.object(main, "GEMINI_API_KEY", "test-key"), \
+                patch.object(main, "_request_gemini_text", side_effect=fake_gemini):
+            response = client.post("/api/diagnose", json=payload)
+
+        self.assertEqual(response.status_code, 200, response.text)
+        prompt = captured["prompt"]
+        self.assertIn("周辺インフラ: OSM上は0件", prompt)
+        self.assertNotIn("周辺インフラ: 異常なし", prompt)
 
     def test_photo_success_passes_inline_image(self) -> None:
         captured: dict = {}
