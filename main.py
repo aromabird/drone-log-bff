@@ -4319,9 +4319,14 @@ def _build_diagnosis_prompt(req: DiagnoseRequest, has_image: bool) -> str:
         "以下の飛行計画データを読み、飛行前の安全診断を日本語で行ってください。",
         "",
         "【出力条件】",
-        "- 全体で250〜350文字程度。",
-        "- 箇条書き4〜5行（各行は「・」で始める）。",
-        "- 1行目は総合判断、2行目以降は主なリスクと実施事項。",
+        "- 全体で220〜300文字程度。前置き・自己紹介・「以下に示します」等は書かない。",
+        "- 次の4行の箇条書きのみ（各行は「・」で始め、1行40文字以内）。6行以上は禁止。",
+        "- 1行目: 「・総合判断: 」に続けて可否と最重要リスクを1文で。",
+        "- 2行目: 「・空域: 」に続けてDID・空港・150m規制など該当する法令と必要な手続き。",
+        "- 3行目: 「・30m・周辺: 」に続けて建物・配電線・電柱・道路・歩行者・車両の確認事項。",
+        "- 4行目: 「・現地確認: 」に続けて離着陸地点・緊急着陸・退避経路・補助者・目視確認。",
+        "- 風・降水が論点になる場合のみ5行目「・気象: 」を追加する。",
+        "- 1行の中で文を完結させ、途中で切れた文や言い直しを残さない。",
         "- データに無い事実を断定しない。",
         "- 添付写真がある場合のみ、写真から見える対象（電線・人物・車両・建物など）に触れる。",
         "- 風速・突風・降水・DID・150m規制・目視外・夜間など、該当する論点に触れる。",
@@ -4568,6 +4573,29 @@ def _normalize_diagnosis_image(req: DiagnoseRequest) -> tuple[str, str]:
     return raw, mime
 
 
+def _truncate_diagnosis_at_sentence(text: str, limit: int) -> str:
+    """診断文が上限を超えたら、文末（。！？改行）で切って「…」を付ける。
+
+    文字数だけで切ると文が途中で欠けて意味が取れなくなるため、
+    上限の半分以降に区切りがあれば区切りまでを残す。
+    """
+
+    if len(text) <= limit:
+        return text
+
+    head = text[:limit]
+    cut = max(
+        head.rfind("。"),
+        head.rfind("！"),
+        head.rfind("？"),
+        head.rfind("\n"),
+        head.rfind("."),
+    )
+    if cut >= limit // 2:
+        return head[: cut + 1].rstrip() + "…"
+    return head.rstrip() + "…"
+
+
 def _extract_gemini_text(payload: dict[str, Any]) -> str:
     """generateContent の応答から診断文を取り出す。"""
 
@@ -4598,7 +4626,7 @@ def _extract_gemini_text(payload: dict[str, Any]) -> str:
     if not text:
         raise _ai_error(502, "ai_empty_response", "AIから診断結果が返りませんでした。")
     if len(text) > MAX_DIAGNOSIS_TEXT_CHARS:
-        text = text[:MAX_DIAGNOSIS_TEXT_CHARS].rstrip() + "…"
+        text = _truncate_diagnosis_at_sentence(text, MAX_DIAGNOSIS_TEXT_CHARS)
     return text
 
 

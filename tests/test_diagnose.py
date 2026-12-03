@@ -408,6 +408,35 @@ class DiagnoseEndpointTest(unittest.TestCase):
         self.assertEqual(detail_code(response), "ai_blocked")
 
 
+class DiagnosisTruncateTest(unittest.TestCase):
+    """診断文の切り詰めは文末で行い、文を途中で欠かない。"""
+
+    def test_short_text_is_returned_as_is(self) -> None:
+        text = "・総合判断: 飛行可能です。"
+        self.assertEqual(main._truncate_diagnosis_at_sentence(text, 2000), text)
+
+    def test_cuts_at_sentence_boundary(self) -> None:
+        text = "・" + "あ" * 28 + "。" + "い" * 60
+        out = main._truncate_diagnosis_at_sentence(text, 40)
+        self.assertTrue(out.endswith("…"), out)
+        self.assertIn("。", out)
+        # 文末（。）の直後で切れているため、文が途中で欠けない
+        self.assertEqual(out, "・" + "あ" * 28 + "。…")
+
+    def test_falls_back_to_hard_limit_without_boundary(self) -> None:
+        out = main._truncate_diagnosis_at_sentence("あ" * 100, 30)
+        self.assertEqual(out, "あ" * 30 + "…")
+
+    def test_prompt_asks_for_four_bullets_without_preface(self) -> None:
+        prompt = main._build_diagnosis_prompt(main.DiagnoseRequest(**BASE_PAYLOAD), False)
+        self.assertIn("・総合判断: ", prompt)
+        self.assertIn("・空域: ", prompt)
+        self.assertIn("・30m・周辺: ", prompt)
+        self.assertIn("・現地確認: ", prompt)
+        self.assertIn("前置き・自己紹介", prompt)
+        self.assertIn("途中で切れた文や言い直しを残さない", prompt)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)
 
