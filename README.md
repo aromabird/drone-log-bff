@@ -291,11 +291,14 @@ PWA は localStorage を正とし、保存時にこのAPIへベストエフォ�
 
   - `status` 省略時は `completed` として扱います（後方互換）。
   - `status: "completed"` は **飛行前・飛行後の2件**、`HH:MM` の離着陸時刻、1分以上の飛行時間が必要です。
+  - `status: "cancelled"`（中止）は **飛行前点検1件** と `abort_reason`（`天候・風速` / `機体トラブル` / `現地状況` / `体調` / `その他`）が必要です。
+    離着陸時刻・飛行時間・飛行後点検は要求しません（`abort_memo` / `aborted_at` は任意）。
+    中止の記録は様式1（飛行日誌）の対象外のため、`POST /api/export-log` へ渡すと `422` になります。
   - `inspections[].items` は **13項目すべて**（`OK` / `NG`）が必要です。不足は `422`。
   - `flight_id` を付けると既存レコードを更新します（存在しないIDは `404`）。完了保存は同じIDで update します。
   - 成功レスポンス: `{"ok": true, "record": {... "flight_id": "FLT-0001", "created_at": "...", "updated_at": "..."}}`
 - `GET /api/flight-records?status=pre_flight_ready&limit=200`
-  - `status` は `pre_flight_ready` / `completed` のみ。`updated_at` の新しい順で返します。
+  - `status` は `pre_flight_ready` / `completed` / `cancelled` のみ。`updated_at` の新しい順で返します。
 - 保存先は `data/flight_records.json`（ディレクトリ `0700` / ファイル `0600`）。
   最大 5,000 件・10MB、`asyncio.Lock` と一時ファイル経由の atomic replace で書き込みます。
 
@@ -1096,6 +1099,10 @@ cd drone-log-bff
 7. `?status=pre_flight_ready` / `?status=completed` の絞り込み
 8. `data/flight_records.json` の権限 `600`
 9. `export-log` が `status` / `inspections` を受け入れる
+10. `cancelled`（中止・理由あり / 離着陸時刻・飛行後点検なし）→ `200` / `FLT-0002`
+11. `cancelled` で中止理由なし → `422`
+12. `?status=cancelled` の絞り込み
+13. `export-log` に `cancelled` → `422`（様式1の対象外）
 
 最後に「すべての flight-records テストが成功しました。」を表示します。
 

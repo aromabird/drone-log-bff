@@ -119,6 +119,9 @@ INSPECTION_ITEM_NAMES = (
 # 離着陸時刻は HH:MM のみ受け付ける。
 HHMM_PATTERN = re.compile(r"^([01]\d|2[0-3]):[0-5]\d$")
 
+# 中止（cancelled）理由の選択肢。PWA の ABORT_REASONS と同じ順序・文言にする。
+ABORT_REASONS = ("天候・風速", "機体トラブル", "現地状況", "体調", "その他")
+
 # AI 飛行前診断（Gemini API）。
 #
 # SDK（google-generativeai / google-genai）は使わず REST を直接呼ぶ。依存を
@@ -721,7 +724,11 @@ class InspectionRecord(BaseModel):
 
 
 class FlightRecord(BaseModel):
-    """飛行日誌（Excel）へ書き出す 1 飛行分の入力。"""
+    """飛行日誌（Excel）へ書き出す 1 飛行分の入力。
+
+    中止（cancelled）は飛行日誌へ記載しないため、このモデルでは受け付けない
+    （``status`` は completed / pre_flight_ready のみ）。
+    """
 
     date: str = Field(..., max_length=32, description="飛行年月日（YYYY-MM-DD）")
     operator_name: str = Field(..., max_length=120, description="操縦者氏名")
@@ -742,7 +749,7 @@ class FlightRecordPayload(BaseModel):
     """飛行記録（status 付き）。PWA の localStorage と同期する。"""
 
     flight_id: str | None = Field(None, max_length=64)
-    status: Literal["pre_flight_ready", "completed"] = "completed"
+    status: Literal["pre_flight_ready", "completed", "cancelled"] = "completed"
     date: str = Field(..., max_length=32)
     pilot_id: str = Field("", max_length=64)
     drone_id: str = Field("", max_length=64)
@@ -761,6 +768,10 @@ class FlightRecordPayload(BaseModel):
     inspections: list[InspectionRecord] = Field(default_factory=list)
     preflight_saved_at: str = Field("", max_length=32)
     completed_at: str = Field("", max_length=32)
+    # 中止（cancelled）のときだけ使う。PWA 側の記録項目と揃える。
+    abort_reason: str = Field("", max_length=64)
+    abort_memo: str = Field("", max_length=200)
+    aborted_at: str = Field("", max_length=32)
 
     @model_validator(mode="after")
     def _validate_status(self) -> "FlightRecordPayload":
@@ -771,6 +782,12 @@ class FlightRecordPayload(BaseModel):
             raise ValueError("点検種別が重複しています。")
         if "飛行前" not in types:
             raise ValueError("飛行前点検がありません。")
+        if self.status == "cancelled":
+            if self.abort_reason not in ABORT_REASONS:
+                raise ValueError(
+                    f"中止理由を指定してください（{' / '.join(ABORT_REASONS)}）。"
+                )
+            return self
         if self.status == "completed":
             if "飛行後" not in types:
                 raise ValueError("完了（completed）には飛行後点検が必要です。")
@@ -2041,6 +2058,8 @@ async def upsert_flight_record(payload: FlightRecordPayload) -> dict[str, Any]:
 
     ``flight_id`` 付きの場合は既存レコードを更新する（フェーズ3からの再開・完了保存）。
     ``status`` 省略時は ``completed`` として扱う（後方互換）。
+    ``cancelled``（中止）は飛行前点検と中止理由だけを必須とし、飛行後点検・
+    離着陸時刻・飛行時間は要求しない。
     """
 
     now = datetime.now(JST).isoformat(timespec="seconds")
@@ -2098,8 +2117,8 @@ async def upsert_flight_record(payload: FlightRecordPayload) -> dict[str, Any]:
 async def list_flight_records(
     status: str | None = Query(
         None,
-        pattern="^(pre_flight_ready|completed)$",
-        description="pre_flight_ready / completed で絞り込む",
+        pattern="^(pre_flight_ready|completed|cancelled)$",
+        description="pre_flight_ready / completed / cancelled で絞り込む",
     ),
     limit: int = Query(200, ge=1, le=1000),
 ) -> dict[str, Any]:

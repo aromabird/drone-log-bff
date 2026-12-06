@@ -264,4 +264,75 @@ assert zipfile.is_zipfile(sys.argv[1]), "xlsx が生成されていません"
 print("   export-log OK")
 PY
 
+echo "10) POST cancelled（飛行後点検・離着陸時刻なし・中止理由あり）→ 200 / FLT-0002"
+"$PYTHON" - "$TMP_DIR/preflight.json" "$TMP_DIR/cancelled.json" "$TMP_DIR/bad_cancelled.json" "$TMP_DIR/export.json" "$TMP_DIR/export_cancelled.json" <<'PY'
+import json
+import sys
+
+cancelled = json.load(open(sys.argv[1], encoding="utf-8"))
+cancelled.update({
+    "status": "cancelled",
+    "abort_reason": "天候・風速",
+    "abort_memo": "現地の風速が基準を超えたため",
+    "aborted_at": "2026-11-15 10:20:00",
+})
+json.dump(cancelled, open(sys.argv[2], "w", encoding="utf-8"), ensure_ascii=False)
+
+bad = dict(cancelled)
+bad["abort_reason"] = ""
+json.dump(bad, open(sys.argv[3], "w", encoding="utf-8"), ensure_ascii=False)
+
+export = json.load(open(sys.argv[4], encoding="utf-8"))
+export["status"] = "cancelled"
+json.dump(export, open(sys.argv[5], "w", encoding="utf-8"), ensure_ascii=False)
+PY
+curl -fsS --max-time 5 -X POST -H 'Content-Type: application/json' \
+  --data-binary "@$TMP_DIR/cancelled.json" \
+  "$BASE_URL/api/flight-records" -o "$TMP_DIR/cancelled_res.json"
+"$PYTHON" - "$TMP_DIR/cancelled_res.json" <<'PY'
+import json
+import sys
+
+data = json.load(open(sys.argv[1], encoding="utf-8"))
+assert data["ok"] is True, data
+record = data["record"]
+assert record["flight_id"] == "FLT-0002", record
+assert record["status"] == "cancelled", record
+assert record["abort_reason"] == "天候・風速", record
+assert record["aborted_at"], record
+assert record["takeoff_time"] == "", record
+assert len(record["inspections"]) == 1, record
+print("   cancelled OK:", record["flight_id"], record["abort_reason"])
+PY
+
+echo "11) POST cancelled だが中止理由なし → 422"
+STATUS=$(curl -s -o "$TMP_DIR/err4.json" -w '%{http_code}' --max-time 5 \
+  -X POST -H 'Content-Type: application/json' \
+  --data-binary "@$TMP_DIR/bad_cancelled.json" \
+  "$BASE_URL/api/flight-records")
+[ "$STATUS" = "422" ] || { echo "ERROR: expected 422, got $STATUS"; cat "$TMP_DIR/err4.json"; exit 1; }
+grep -q "中止理由" "$TMP_DIR/err4.json" || { echo "ERROR: 中止理由のメッセージがありません"; cat "$TMP_DIR/err4.json"; exit 1; }
+echo "   422 OK"
+
+echo "12) GET ?status=cancelled → 1 件 / ?status=completed → 1 件"
+curl -fsS --max-time 5 "$BASE_URL/api/flight-records?status=cancelled" -o "$TMP_DIR/list_cancelled.json"
+"$PYTHON" - "$TMP_DIR/list_cancelled.json" <<'PY'
+import json
+import sys
+
+data = json.load(open(sys.argv[1], encoding="utf-8"))
+assert data["total"] == 1, data
+assert data["status"] == "cancelled", data
+assert data["records"][0]["status"] == "cancelled", data
+print("   cancelled filter OK")
+PY
+
+echo "13) export-log に cancelled を渡す → 422（様式1の対象外）"
+STATUS=$(curl -s -o "$TMP_DIR/err5.json" -w '%{http_code}' --max-time 10 \
+  -X POST -H 'Content-Type: application/json' \
+  --data-binary "@$TMP_DIR/export_cancelled.json" \
+  "$BASE_URL/api/export-log")
+[ "$STATUS" = "422" ] || { echo "ERROR: export-log expected 422, got $STATUS"; cat "$TMP_DIR/err5.json"; exit 1; }
+echo "   422 OK"
+
 echo "すべての flight-records テストが成功しました。"
