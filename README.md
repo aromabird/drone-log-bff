@@ -299,8 +299,13 @@ PWA は localStorage を正とし、保存時にこのAPIへベストエフォ�
   - 成功レスポンス: `{"ok": true, "record": {... "flight_id": "FLT-0001", "created_at": "...", "updated_at": "..."}}`
 - `GET /api/flight-records?status=pre_flight_ready&limit=200`
   - `status` は `pre_flight_ready` / `completed` / `cancelled` のみ。`updated_at` の新しい順で返します。
+  - `plan_status`（`draft` / `ready` / `cancelled` / `flown`）と `notification_status`（`not_required` / `pending` / `notified` / `notification_cancelled` / `unknown`）でも絞り込めます（v0.7.0・段階A）。
+- 段階Aの三層フィールド（v0.7.0）: `plan_status` / `log_status` / `notification_status` / `notified_at` / `notification_cancelled_at` /
+  `approval_id` / `approval_number` / `application_type` / `manual_type`。いずれも未指定なら `status` から既定値を補完するため、
+  **旧ペイロード（v1.5.0 以前）はそのまま受理**します。PII（技能証明番号・保険証券番号）はモデルに無く、送られても保存しません。
 - 保存先は `data/flight_records.json`（ディレクトリ `0700` / ファイル `0600`）。
   最大 5,000 件・10MB、`asyncio.Lock` と一時ファイル経由の atomic replace で書き込みます。
+  ストアは `{"version": 2, "records": [...]}` で、`version: 1` の旧ファイルは読み込み時に冪等に移行します。
 
 ```bash
 curl -sS "http://127.0.0.1:8000/api/flight-records?status=pre_flight_ready"

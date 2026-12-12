@@ -62,6 +62,8 @@ import legal
 load_dotenv(Path(__file__).resolve().parent / ".env")
 
 SERVICE_NAME = "drone-log-bff"
+# アプリのバージョン（FastAPI の表示・User-Agent と揃える）。PWA は v1.6.0、BFF は 0.7.0。
+APP_VERSION = "0.7.0"
 
 # 日本標準時（UTC+9）。日本には夏時間がないため固定オフセットでよい。
 JST = timezone(timedelta(hours=9), name="JST")
@@ -121,6 +123,19 @@ HHMM_PATTERN = re.compile(r"^([01]\d|2[0-3]):[0-5]\d$")
 
 # 中止（cancelled）理由の選択肢。PWA の ABORT_REASONS と同じ順序・文言にする。
 ABORT_REASONS = ("天候・風速", "機体トラブル", "現地状況", "体調", "その他")
+
+# 段階A: 三層モデル（DIPS 2.0）の語彙。PWA の index.html と揃える。
+PLAN_STATUSES = ("draft", "ready", "cancelled", "flown")
+LOG_STATUSES = ("none", "ready", "completed", "cancelled")
+NOTIFICATION_STATUSES = (
+    "not_required",
+    "pending",
+    "notified",
+    "notification_cancelled",
+    "unknown",
+)
+APPLICATION_TYPES = ("blanket_no_location", "blanket_with_location", "individual")
+MANUAL_TYPES = ("01", "02")
 
 # AI 飛行前診断（Gemini API）。
 #
@@ -367,7 +382,7 @@ app = FastAPI(
         "AI 飛行前診断は Gemini API を BFF 経由で呼び出します。"
         "現在の気象（風・天候）は気象庁アメダスを主系に取得します。"
     ),
-    version="0.6.0",
+    version=APP_VERSION,
 )
 
 # CORS は「PWA の配信元」と「ローカル開発」だけに限定する。
@@ -772,6 +787,16 @@ class FlightRecordPayload(BaseModel):
     abort_reason: str = Field("", max_length=64)
     abort_memo: str = Field("", max_length=200)
     aborted_at: str = Field("", max_length=32)
+    # 段階A: 三層モデル（承認・通報・実績の状態）。旧クライアント未指定は validator で補完する。
+    plan_status: str = Field("", max_length=16)
+    log_status: str = Field("", max_length=16)
+    notification_status: str = Field("", max_length=32)
+    notified_at: str = Field("", max_length=32)
+    notification_cancelled_at: str = Field("", max_length=32)
+    approval_id: str = Field("", max_length=64)
+    approval_number: str = Field("", max_length=64)
+    application_type: str = Field("", max_length=32)
+    manual_type: str = Field("", max_length=2)
 
     @model_validator(mode="after")
     def _validate_status(self) -> "FlightRecordPayload":
@@ -782,6 +807,43 @@ class FlightRecordPayload(BaseModel):
             raise ValueError("点検種別が重複しています。")
         if "飛行前" not in types:
             raise ValueError("飛行前点検がありません。")
+
+        # 段階A: 三層モデルの語彙検証（未指定は後方互換のため補完する）
+        if self.plan_status and self.plan_status not in PLAN_STATUSES:
+            raise ValueError(
+                f"plan_status は {' / '.join(PLAN_STATUSES)} のいずれかです。"
+            )
+        if self.log_status and self.log_status not in LOG_STATUSES:
+            raise ValueError(
+                f"log_status は {' / '.join(LOG_STATUSES)} のいずれかです。"
+            )
+        if self.notification_status and self.notification_status not in NOTIFICATION_STATUSES:
+            raise ValueError(
+                "notification_status は "
+                f"{' / '.join(NOTIFICATION_STATUSES)} のいずれかです。"
+            )
+        if self.application_type and self.application_type not in APPLICATION_TYPES:
+            raise ValueError(
+                f"application_type は {' / '.join(APPLICATION_TYPES)} のいずれかです。"
+            )
+        if self.manual_type and self.manual_type not in MANUAL_TYPES:
+            raise ValueError("manual_type は 01 または 02 です（併用不可）。")
+
+        if not self.plan_status:
+            self.plan_status = {
+                "pre_flight_ready": "ready",
+                "cancelled": "cancelled",
+            }.get(self.status, "flown")
+        if not self.log_status:
+            # v1.5.0 までの中止は「飛行前点検済み→中止」しかないため FlightLog は存在する。
+            # 新規の点検前中止は PWA が log_status="none" を明示する。
+            self.log_status = {
+                "pre_flight_ready": "ready",
+                "cancelled": "cancelled",
+            }.get(self.status, "completed")
+        if not self.notification_status:
+            self.notification_status = "unknown"
+
         if self.status == "cancelled":
             if self.abort_reason not in ABORT_REASONS:
                 raise ValueError(
@@ -1275,7 +1337,7 @@ def _request_overpass(query: str, deadline: float) -> dict[str, Any]:
                 url,
                 data={"data": query},
                 headers={
-                    "User-Agent": f"{SERVICE_NAME}/0.5.0 (power-infra-check)",
+                    "User-Agent": f"{SERVICE_NAME}/{APP_VERSION} (power-infra-check)",
                     "Accept": "application/json",
                 },
                 timeout=_overpass_mirror_timeout(deadline, mirrors_left),
@@ -1854,7 +1916,7 @@ def _fetch_osm_api_scan(
         response = requests.get(
             url,
             headers={
-                "User-Agent": f"{SERVICE_NAME}/0.5.0 (power-infra-check)",
+                "User-Agent": f"{SERVICE_NAME}/{APP_VERSION} (power-infra-check)",
                 "Accept": "application/xml",
             },
             timeout=_bounded_timeout(deadline, *OSM_API_TIMEOUT),
@@ -2006,7 +2068,54 @@ async def get_backup() -> JSONResponse:
 def _empty_flight_records() -> dict[str, Any]:
     """飛行記録ストアの初期構造。"""
 
-    return {"version": 1, "records": []}
+    return {"version": 2, "records": []}
+
+
+def _migrate_flight_record(row: dict[str, Any]) -> bool:
+    """1件のレコードへ三層モデルの既定値を補完する（冪等・追加制約6）。"""
+
+    changed = False
+    status = str(row.get("status") or "completed")
+    if not row.get("plan_status"):
+        row["plan_status"] = {
+            "pre_flight_ready": "ready",
+            "cancelled": "cancelled",
+        }.get(status, "flown")
+        changed = True
+    if not row.get("log_status"):
+        row["log_status"] = {
+            "pre_flight_ready": "ready",
+            "cancelled": "cancelled",
+        }.get(status, "completed")
+        changed = True
+    if not row.get("notification_status"):
+        row["notification_status"] = "unknown"
+        changed = True
+    for key in (
+        "notified_at",
+        "notification_cancelled_at",
+        "approval_id",
+        "approval_number",
+        "application_type",
+        "manual_type",
+    ):
+        if not isinstance(row.get(key), str):
+            row[key] = ""
+            changed = True
+    return changed
+
+
+def _migrate_flight_store(store: dict[str, Any]) -> bool:
+    """ストア全体を version 2 へ移行する（冪等。2回目は False）。"""
+
+    changed = False
+    for row in store.get("records") or []:
+        if isinstance(row, dict) and _migrate_flight_record(row):
+            changed = True
+    if int(store.get("version") or 0) < 2:
+        store["version"] = 2
+        changed = True
+    return changed
 
 
 def _load_flight_records() -> dict[str, Any]:
@@ -2025,6 +2134,12 @@ def _load_flight_records() -> dict[str, Any]:
         ) from exc
     if not isinstance(data, dict) or not isinstance(data.get("records"), list):
         raise HTTPException(status_code=500, detail="飛行記録の形式が不正です。")
+    # 段階A: 旧ストア（version=1）を冪等に移行する。失敗しても読み取りは継続する。
+    if _migrate_flight_store(data):
+        try:
+            _write_flight_records(data)
+        except Exception:  # noqa: BLE001 - 移行の保存失敗は致命的ではない
+            logger.warning("failed to persist flight store migration", exc_info=True)
     return data
 
 
@@ -2120,6 +2235,16 @@ async def list_flight_records(
         pattern="^(pre_flight_ready|completed|cancelled)$",
         description="pre_flight_ready / completed / cancelled で絞り込む",
     ),
+    plan_status: str | None = Query(
+        None,
+        pattern="^(draft|ready|cancelled|flown)$",
+        description="FlightPlan の状態（draft / ready / cancelled / flown）で絞り込む",
+    ),
+    notification_status: str | None = Query(
+        None,
+        pattern="^(not_required|pending|notified|notification_cancelled|unknown)$",
+        description="通報状態（5値）で絞り込む",
+    ),
     limit: int = Query(200, ge=1, le=1000),
 ) -> dict[str, Any]:
     """保存済みの飛行記録を新しい順で返す。"""
@@ -2128,6 +2253,13 @@ async def list_flight_records(
     records: list[dict[str, Any]] = store["records"]
     if status:
         records = [row for row in records if row.get("status") == status]
+    if plan_status:
+        records = [row for row in records if row.get("plan_status") == plan_status]
+    if notification_status:
+        records = [
+            row for row in records
+            if row.get("notification_status") == notification_status
+        ]
     records = sorted(
         records,
         key=lambda row: str(row.get("updated_at") or row.get("created_at") or ""),
@@ -2137,6 +2269,8 @@ async def list_flight_records(
         "ok": True,
         "total": len(records),
         "status": status or "all",
+        "plan_status": plan_status or "all",
+        "notification_status": notification_status or "all",
         "records": records[:limit],
     }
 

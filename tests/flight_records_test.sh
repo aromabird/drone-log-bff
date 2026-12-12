@@ -335,4 +335,106 @@ STATUS=$(curl -s -o "$TMP_DIR/err5.json" -w '%{http_code}' --max-time 10 \
 [ "$STATUS" = "422" ] || { echo "ERROR: export-log expected 422, got $STATUS"; cat "$TMP_DIR/err5.json"; exit 1; }
 echo "   422 OK"
 
+echo "14) 段階A: 三層フィールド付き POST → 200 / PII は保存しない"
+"$PYTHON" - "$TMP_DIR/preflight.json" "$TMP_DIR/layered.json" <<'PY'
+import json
+import sys
+
+payload = json.load(open(sys.argv[1], encoding="utf-8"))
+payload.pop("flight_id", None)
+payload.update({
+    "plan_status": "ready",
+    "log_status": "ready",
+    "notification_status": "pending",
+    "approval_id": "APR-0001",
+    "approval_number": "R06-1234",
+    "application_type": "blanket_no_location",
+    "manual_type": "01",
+    # PII は BFF に保存しない（送られてもモデルに無いので落ちる）
+    "license_no": "JP1234567890",
+    "policy_no": "POL-9999",
+})
+json.dump(payload, open(sys.argv[2], "w", encoding="utf-8"), ensure_ascii=False)
+PY
+curl -fsS --max-time 5 -X POST -H 'Content-Type: application/json' \
+  --data-binary "@$TMP_DIR/layered.json" \
+  "$BASE_URL/api/flight-records" -o "$TMP_DIR/layered_res.json"
+"$PYTHON" - "$TMP_DIR/layered_res.json" <<'PY'
+import json
+import sys
+
+data = json.load(open(sys.argv[1], encoding="utf-8"))
+record = data["record"]
+assert record["plan_status"] == "ready", record
+assert record["log_status"] == "ready", record
+assert record["notification_status"] == "pending", record
+assert record["approval_id"] == "APR-0001", record
+assert record["application_type"] == "blanket_no_location", record
+assert record["manual_type"] == "01", record
+for key in ("license_no", "policy_no", "licenseNo", "policyNo"):
+    assert key not in record, (key, record)
+print("   layered OK:", record["flight_id"], record["plan_status"], record["notification_status"])
+PY
+
+echo "15) 旧ペイロード（三層フィールドなし）→ 既定値を補完して 200"
+"$PYTHON" - "$TMP_DIR/preflight.json" "$TMP_DIR/legacy.json" <<'PY'
+import json
+import sys
+
+payload = json.load(open(sys.argv[1], encoding="utf-8"))
+payload.pop("flight_id", None)
+for key in ("plan_status", "log_status", "notification_status", "approval_id",
+            "approval_number", "application_type", "manual_type"):
+    payload.pop(key, None)
+json.dump(payload, open(sys.argv[2], "w", encoding="utf-8"), ensure_ascii=False)
+PY
+curl -fsS --max-time 5 -X POST -H 'Content-Type: application/json' \
+  --data-binary "@$TMP_DIR/legacy.json" \
+  "$BASE_URL/api/flight-records" -o "$TMP_DIR/legacy_res.json"
+"$PYTHON" - "$TMP_DIR/legacy_res.json" <<'PY'
+import json
+import sys
+
+data = json.load(open(sys.argv[1], encoding="utf-8"))
+record = data["record"]
+assert record["plan_status"] == "ready", record
+assert record["log_status"] == "ready", record
+assert record["notification_status"] == "unknown", record
+print("   legacy defaults OK:", record["flight_id"])
+PY
+
+echo "16) GET ?plan_status=ready&notification_status=pending → 1 件"
+curl -fsS --max-time 5 \
+  "$BASE_URL/api/flight-records?plan_status=ready&notification_status=pending" \
+  -o "$TMP_DIR/list_layered.json"
+"$PYTHON" - "$TMP_DIR/list_layered.json" <<'PY'
+import json
+import sys
+
+data = json.load(open(sys.argv[1], encoding="utf-8"))
+assert data["total"] == 1, data
+assert data["plan_status"] == "ready", data
+assert data["notification_status"] == "pending", data
+print("   three-layer filter OK")
+PY
+
+echo "17) ストア version=2 / 移行は冪等（GET 2回で件数・version が不変）"
+curl -fsS --max-time 5 "$BASE_URL/api/flight-records" -o "$TMP_DIR/all1.json"
+curl -fsS --max-time 5 "$BASE_URL/api/flight-records" -o "$TMP_DIR/all2.json"
+"$PYTHON" - "$TMP_DIR/all1.json" "$TMP_DIR/all2.json" "$TMP_DIR/data/flight_records.json" <<'PY'
+import json
+import sys
+
+first = json.load(open(sys.argv[1], encoding="utf-8"))
+second = json.load(open(sys.argv[2], encoding="utf-8"))
+store = json.load(open(sys.argv[3], encoding="utf-8"))
+assert store["version"] == 2, store
+assert first["total"] == second["total"], (first["total"], second["total"])
+for row in store["records"]:
+    assert row.get("plan_status"), row
+    assert row.get("log_status"), row
+    assert row.get("notification_status"), row
+print("   store version=2 / idempotent OK:", store["version"], first["total"])
+PY
+
 echo "すべての flight-records テストが成功しました。"
