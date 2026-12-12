@@ -127,6 +127,145 @@ class DiagnoseEndpointTest(unittest.TestCase):
         self.assertIn("DID判定: DID内", captured["prompt"])
         self.assertIn("鉄塔数: 2件", captured["prompt"])
         self.assertIn("添付画像: なし", captured["prompt"])
+        # 地上・周辺リスク（30m距離・配電線・ストリートビュー）の確認を必ず含める。
+        self.assertIn("30m", captured["prompt"])
+        self.assertIn("配電線", captured["prompt"])
+        self.assertIn("ストリートビュー", captured["prompt"])
+        self.assertIn("離着陸", captured["prompt"])
+        self.assertIn("AI診断は補助", captured["prompt"])
+
+    def test_ground_risk_and_location_note_are_reflected(self) -> None:
+        captured: dict = {}
+
+        def fake_gemini(prompt, image_base64, image_mime_type):
+            captured["prompt"] = prompt
+            return "・総合判断: 現地確認が必要です。"
+
+        payload = dict(BASE_PAYLOAD)
+        payload["flight"] = dict(BASE_PAYLOAD["flight"])
+        payload["flight"]["location_note"] = "住所検索の結果が入力住所と一致していません。"
+        payload["infrastructure"] = dict(BASE_PAYLOAD["infrastructure"])
+        payload["infrastructure"]["ground_risk_note"] = (
+            "第三者の物件から30m以上離れているか、配電線・電柱を確認してください。"
+        )
+
+        with patch.object(main, "GEMINI_API_KEY", "test-key"), \
+                patch.object(main, "_request_gemini_text", side_effect=fake_gemini):
+            response = client.post("/api/diagnose", json=payload)
+
+        self.assertEqual(response.status_code, 200, response.text)
+        prompt = captured["prompt"]
+        self.assertIn("位置の精度: 住所検索の結果が入力住所と一致していません。", prompt)
+        self.assertIn("地上・周辺リスクの注意: 第三者の物件から30m以上", prompt)
+
+    def test_new_power_scan_fields_are_accepted_and_reflected(self) -> None:
+        captured: dict = {}
+
+        def fake_gemini(prompt, image_base64, image_mime_type):
+            captured["prompt"] = prompt
+            return "・総合判断: 変電所のため現地確認が必要です。"
+
+        payload = dict(BASE_PAYLOAD)
+        payload["infrastructure"] = {
+            "power_risk_detected": False,
+            "power_risk_level": "medium",
+            "power_transmission_detected": False,
+            "power_facility_detected": True,
+            "power_nearby_detected": True,
+            "nearby_unknown": False,
+            "power_unknown": False,
+            "towers_count": 0,
+            "lines_count": 0,
+            "power_scan": {
+                "detail_radius_m": 300,
+                "scan_radius_m": 1000,
+                "scan_complete": True,
+                "risk_level": "medium",
+                "within_detail": {
+                    "substations": 1,
+                    "generators": 1,
+                },
+                "within_scan": {
+                    "towers": 1,
+                    "substations": 1,
+                    "generators": 2,
+                },
+                "nearest": [
+                    {
+                        "kind": "substation",
+                        "osm_type": "node",
+                        "distance_m": 149,
+                        "within_detail": True,
+                        "voltage_kv": 66.0,
+                    }
+                ],
+            },
+            "message": "半径300m以内に変電所1件を検知しました（参考）。",
+            "source": "overpass",
+        }
+
+        with patch.object(main, "GEMINI_API_KEY", "test-key"), \
+                patch.object(main, "_request_gemini_text", side_effect=fake_gemini):
+            response = client.post("/api/diagnose", json=payload)
+
+        self.assertEqual(response.status_code, 200, response.text)
+        prompt = captured["prompt"]
+        self.assertIn("周辺インフラ: 中リスク", prompt)
+        self.assertIn("リスク段階: medium", prompt)
+        self.assertIn("変電所・発電所: あり", prompt)
+        self.assertIn("周辺1kmの走査: 確認済み", prompt)
+
+    def test_building_proximity_is_reflected_in_prompt(self) -> None:
+        captured: dict = {}
+
+        def fake_gemini(prompt, image_base64, image_mime_type):
+            captured["prompt"] = prompt
+            return "・総合判断: 建物との離隔距離を確認してください。"
+
+        payload = dict(BASE_PAYLOAD)
+        payload["infrastructure"] = {
+            "power_risk_detected": False,
+            "power_risk_level": "none",
+            "nearby_buildings_30m_count": 2,
+            "nearest_building_30m_m": 12,
+            "buildings_30m_unknown": False,
+            "message": "半径30m以内に建物2件を検知しました。",
+            "source": "overpass",
+        }
+
+        with patch.object(main, "GEMINI_API_KEY", "test-key"), \
+                patch.object(main, "_request_gemini_text", side_effect=fake_gemini):
+            response = client.post("/api/diagnose", json=payload)
+
+        self.assertEqual(response.status_code, 200, response.text)
+        prompt = captured["prompt"]
+        self.assertIn("30m以内の建物: 2件（最寄り約12m）", prompt)
+        self.assertIn("建物の自動検出はOSMに登録されたbuilding=*のみ", prompt)
+
+    def test_zero_power_counts_are_not_reported_as_no_anomaly(self) -> None:
+        captured: dict = {}
+
+        def fake_gemini(prompt, image_base64, image_mime_type):
+            captured["prompt"] = prompt
+            return "・総合判断: 現地確認が必要です。"
+
+        payload = dict(BASE_PAYLOAD)
+        payload["infrastructure"] = {
+            "power_risk_detected": False,
+            "towers_count": 0,
+            "lines_count": 0,
+            "message": "OSM上は半径300m以内に鉄塔・送電線の登録が0件でした。",
+            "source": "osm-api",
+        }
+
+        with patch.object(main, "GEMINI_API_KEY", "test-key"), \
+                patch.object(main, "_request_gemini_text", side_effect=fake_gemini):
+            response = client.post("/api/diagnose", json=payload)
+
+        self.assertEqual(response.status_code, 200, response.text)
+        prompt = captured["prompt"]
+        self.assertIn("周辺インフラ: OSM上は0件", prompt)
+        self.assertNotIn("周辺インフラ: 異常なし", prompt)
 
     def test_photo_success_passes_inline_image(self) -> None:
         captured: dict = {}
@@ -267,6 +406,35 @@ class DiagnoseEndpointTest(unittest.TestCase):
             response = client.post("/api/diagnose", json=BASE_PAYLOAD)
         self.assertEqual(response.status_code, 422)
         self.assertEqual(detail_code(response), "ai_blocked")
+
+
+class DiagnosisTruncateTest(unittest.TestCase):
+    """診断文の切り詰めは文末で行い、文を途中で欠かない。"""
+
+    def test_short_text_is_returned_as_is(self) -> None:
+        text = "・総合判断: 飛行可能です。"
+        self.assertEqual(main._truncate_diagnosis_at_sentence(text, 2000), text)
+
+    def test_cuts_at_sentence_boundary(self) -> None:
+        text = "・" + "あ" * 28 + "。" + "い" * 60
+        out = main._truncate_diagnosis_at_sentence(text, 40)
+        self.assertTrue(out.endswith("…"), out)
+        self.assertIn("。", out)
+        # 文末（。）の直後で切れているため、文が途中で欠けない
+        self.assertEqual(out, "・" + "あ" * 28 + "。…")
+
+    def test_falls_back_to_hard_limit_without_boundary(self) -> None:
+        out = main._truncate_diagnosis_at_sentence("あ" * 100, 30)
+        self.assertEqual(out, "あ" * 30 + "…")
+
+    def test_prompt_asks_for_four_bullets_without_preface(self) -> None:
+        prompt = main._build_diagnosis_prompt(main.DiagnoseRequest(**BASE_PAYLOAD), False)
+        self.assertIn("・総合判断: ", prompt)
+        self.assertIn("・空域: ", prompt)
+        self.assertIn("・30m・周辺: ", prompt)
+        self.assertIn("・現地確認: ", prompt)
+        self.assertIn("前置き・自己紹介", prompt)
+        self.assertIn("途中で切れた文や言い直しを残さない", prompt)
 
 
 if __name__ == "__main__":
