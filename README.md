@@ -236,7 +236,7 @@ PWA の設定タブ「データの手動同期」が使うバックアップAPI�
 
 **v0.8.0（段階C: backup PII 整合）**: POST / GET の両方で個人情報を除去します（二層防御）。
 
-- 除去するキー（`BACKUP_PII_KEYS`。PWA の `stripBackupPii_` と同じ）: `name` / `licenseNo` / `contact` / `policyNo` / `inspector`
+- 除去するキー（`BACKUP_PII_KEYS`。PWA の `stripBackupPii_` と同じ）: `name` / `licenseNo` / `contact` / `policyNo` / `inspector` / `emergencyContact`
   - `drone-log:mock:v1` などの JSON 文字列値はパースして再帰的に除去し、JSON でない値はそのまま残します。
   - `drone-log:inspector` は値が実施者名そのものなのでキーごと落とします。
 - `POST /api/backup`
@@ -246,7 +246,7 @@ PWA の設定タブ「データの手動同期」が使うバックアップAPI�
 - `GET /api/backup`
   - `data/backup.json` を返します（旧ファイルに個人情報が残っていても返却時に除去）。ファイルが無い場合は `{}`。
   - `Cache-Control: no-store` を付けます。
-- 既存ファイルの掃除（任意・明示実行）: `python3 tools/cleanup_backup_pii.py`（既定 dry-run）で件数のみ確認し、`--apply` で除去（元ファイルは `backup.json.bak-YYYYmmdd-HHMMSS` に退避）。
+- 既存ファイルの掃除（任意・明示実行）: `python3 tools/cleanup_backup_pii.py`（既定 dry-run）で件数と変更前 sha256 を確認し、`--apply` で除去。**退避コピー（.bak）は作らない**（コピーに PII が残るため）代わりに除去件数と変更前後の sha256 を出力します。
 
 ```bash
 curl -sS http://127.0.0.1:8000/api/backup

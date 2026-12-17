@@ -55,7 +55,7 @@ PY
 
 echo "2) POST（PII 含む）→ 200 / 保存ファイルは PII を除去した内容になる"
 cat > "$TMP_DIR/payload.json" <<'JSON'
-{"drone-log:mock:v1":"{\"pilots\":[{\"pilotId\":\"PLT-0001\",\"name\":\"テスト 太郎\",\"licenseNo\":\"LIC-123\",\"contact\":\"090-0000-0000\"}],\"insurances\":[{\"insuranceId\":\"INSR-0001\",\"company\":\"テスト保険\",\"policyNo\":\"POL-999\"}],\"inspections\":[{\"inspectionId\":\"INS-0001\",\"type\":\"飛行前\",\"inspector\":\"テスト 太郎\"}]}","drone-log:inspector":"テスト 太郎","drone-log:last-pilot":"PLT-0001"}
+{"drone-log:mock:v1":"{\"pilots\":[{\"pilotId\":\"PLT-0001\",\"name\":\"テスト 太郎\",\"licenseNo\":\"LIC-123\",\"contact\":\"090-0000-0000\"}],\"insurances\":[{\"insuranceId\":\"INSR-0001\",\"company\":\"テスト保険\",\"policyNo\":\"POL-999\"}],\"approvals\":[{\"approvalId\":\"APR-0001\",\"emergencyContact\":\"090-8888-7777\",\"notes\":\"河川敷\"}],\"inspections\":[{\"inspectionId\":\"INS-0001\",\"type\":\"飛行前\",\"inspector\":\"テスト 太郎\"}]}","drone-log:inspector":"テスト 太郎","drone-log:last-pilot":"PLT-0001"}
 JSON
 curl -fsS --max-time 5 -X POST \
   -H "Content-Type: application/json" \
@@ -88,9 +88,11 @@ assert saved.get("drone-log:last-pilot") == "PLT-0001", saved
 db = json.loads(saved["drone-log:mock:v1"])
 assert db["pilots"] == [{"pilotId": "PLT-0001"}], db["pilots"]
 assert db["insurances"] == [{"insuranceId": "INSR-0001", "company": "テスト保険"}], db["insurances"]
+# emergencyContact は除去し、他の項目は残す
+assert db["approvals"] == [{"approvalId": "APR-0001", "notes": "河川敷"}], db["approvals"]
 assert "inspector" not in db["inspections"][0], db["inspections"][0]
 text = json.dumps(saved, ensure_ascii=False)
-for secret in ("LIC-123", "POL-999", "090-0000-0000", "テスト 太郎"):
+for secret in ("LIC-123", "POL-999", "090-0000-0000", "090-8888-7777", "テスト 太郎"):
     assert secret not in text, "PII が残っています: " + secret
 print("   PII 除去済みで保存 OK")
 PY
@@ -127,7 +129,7 @@ with open(sys.argv[1], encoding="utf-8") as fh:
 assert "drone-log:inspector" not in data, data.keys()
 assert data.get("drone-log:last-pilot") == "PLT-0001", data
 text = json.dumps(data, ensure_ascii=False)
-for secret in ("LIC-123", "POL-999", "090-0000-0000", "テスト 太郎"):
+for secret in ("LIC-123", "POL-999", "090-0000-0000", "090-8888-7777", "テスト 太郎"):
     assert secret not in text, "GET に PII が残っています: " + secret
 print("   legacy GET sanitize OK")
 PY

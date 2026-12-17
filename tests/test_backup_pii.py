@@ -6,6 +6,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import shutil
@@ -35,9 +36,11 @@ class SanitizeBackupPayloadTest(unittest.TestCase):
                 }
             ],
             "insurances": [{"insuranceId": "INSR-0001", "company": "A社", "policyNo": "POL-999"}],
+            "approvals": [{"approvalId": "APR-0001", "emergencyContact": "090-9999-8888", "notes": "河川敷"}],
             "flights": [
                 {
                     "flightId": "FLT-0001",
+                    "emergencyContact": "090-9999-8888",
                     "pilotSnapshot": {"pilotId": "PLT-0001", "name": "山田 太郎", "licenseNo": "LIC-123"},
                     "insuranceSnapshot": {"insuranceId": "INSR-0001", "policyNo": "POL-999"},
                 }
@@ -62,14 +65,20 @@ class SanitizeBackupPayloadTest(unittest.TestCase):
         restored = json.loads(sanitized["drone-log:mock:v1"])
         self.assertEqual(restored["pilots"], [{"pilotId": "PLT-0001", "licenseType": "一等"}])
         self.assertEqual(restored["insurances"], [{"insuranceId": "INSR-0001", "company": "A社"}])
+        # emergencyContact は承認・飛行の両方から除去し、他の項目は残す
+        self.assertEqual(restored["approvals"], [{"approvalId": "APR-0001", "notes": "河川敷"}])
+        self.assertNotIn("emergencyContact", restored["flights"][0])
         self.assertEqual(restored["flights"][0]["pilotSnapshot"], {"pilotId": "PLT-0001"})
         self.assertEqual(restored["flights"][0]["insuranceSnapshot"], {"insuranceId": "INSR-0001"})
         self.assertNotIn("inspector", restored["inspections"][0])
         self.assertEqual(restored["drones"], [{"droneId": "DRN-0001", "modelName": "テスト機"}])
 
         text = json.dumps(sanitized, ensure_ascii=False)
-        for secret in ("LIC-123", "POL-999", "090-0000-0000", "山田"):
+        for secret in ("LIC-123", "POL-999", "090-0000-0000", "090-9999-8888", "山田"):
             self.assertNotIn(secret, text)
+
+        # キー一覧に emergencyContact が含まれる（PWA の BACKUP_PII_KEYS と同じ）
+        self.assertIn("emergencyContact", main.BACKUP_PII_KEYS)
 
         # 入力は変更しない
         self.assertIn("LIC-123", payload["drone-log:mock:v1"])
@@ -104,7 +113,10 @@ class CleanupToolTest(unittest.TestCase):
     def _write_backup(self, data_dir: Path) -> Path:
         data_dir.mkdir(parents=True, exist_ok=True)
         path = data_dir / "backup.json"
-        db = {"pilots": [{"pilotId": "PLT-0001", "name": "山田 太郎", "licenseNo": "LIC-123"}]}
+        db = {
+            "pilots": [{"pilotId": "PLT-0001", "name": "山田 太郎", "licenseNo": "LIC-123"}],
+            "approvals": [{"approvalId": "APR-0001", "emergencyContact": "EMERG-999", "notes": "河川敷"}],
+        }
         payload = {
             "drone-log:mock:v1": json.dumps(db, ensure_ascii=False),
             "drone-log:inspector": "山田 太郎",
@@ -127,10 +139,11 @@ class CleanupToolTest(unittest.TestCase):
             self.assertNotIn(secret, result.stdout)
             self.assertNotIn(secret, result.stderr)
 
-    def test_apply_removes_pii_and_keeps_backup_copy(self) -> None:
+    def test_apply_removes_pii_without_backup_copy_and_records_hashes(self) -> None:
         tmp = Path(tempfile.mkdtemp())
         self.addCleanup(shutil.rmtree, tmp, True)
         path = self._write_backup(tmp)
+        before_sha = hashlib.sha256(path.read_bytes()).hexdigest()
 
         result = self._run(tmp, "--apply")
         self.assertEqual(result.returncode, 0, result.stderr)
@@ -139,14 +152,24 @@ class CleanupToolTest(unittest.TestCase):
         self.assertEqual(sanitized["drone-log:last-pilot"], "PLT-0001")
         restored = json.loads(sanitized["drone-log:mock:v1"])
         self.assertEqual(restored["pilots"], [{"pilotId": "PLT-0001"}])
+        self.assertEqual(restored["approvals"], [{"approvalId": "APR-0001", "notes": "河川敷"}])
         text = path.read_text(encoding="utf-8")
-        for secret in ("LIC-123", "山田"):
+        for secret in ("LIC-123", "山田", "EMERG-999"):
             self.assertNotIn(secret, text)
 
-        backups = list(tmp.glob("backup.json.bak-*"))
-        self.assertEqual(len(backups), 1)
-        self.assertEqual(backups[0].stat().st_mode & 0o777, 0o600)
+        # 退避コピー（.bak）は作らない（PII が残るコピーを残さない）
+        self.assertEqual(sorted(p.name for p in tmp.iterdir()), ["backup.json"])
         self.assertEqual(path.stat().st_mode & 0o777, 0o600)
+
+        # 代わりに件数と変更前後の sha256 を出力する（値は出さない）
+        after_sha = hashlib.sha256(path.read_bytes()).hexdigest()
+        self.assertIn("PII キーを", result.stdout)
+        self.assertIn(before_sha, result.stdout)
+        self.assertIn(after_sha, result.stdout)
+        self.assertNotEqual(before_sha, after_sha)
+        for secret in ("LIC-123", "山田", "EMERG-999"):
+            self.assertNotIn(secret, result.stdout)
+            self.assertNotIn(secret, result.stderr)
 
     def test_missing_file_is_reported(self) -> None:
         tmp = Path(tempfile.mkdtemp())

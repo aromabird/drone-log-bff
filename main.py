@@ -97,8 +97,8 @@ BACKUP_LOCK = asyncio.Lock()
 
 # 段階C: /api/backup へ保存・返却しない個人情報キー。
 # PWA の BACKUP_PII_KEYS（index.html の DLOG_PURE）と同じキーに保つこと。
-# 氏名・技能証明番号・連絡先・保険証券番号・実施者名。
-BACKUP_PII_KEYS = ("name", "licenseNo", "contact", "policyNo", "inspector")
+# 氏名・技能証明番号・連絡先・保険証券番号・実施者名・緊急連絡先。
+BACKUP_PII_KEYS = ("name", "licenseNo", "contact", "policyNo", "inspector", "emergencyContact")
 # 値そのものが実施者名の localStorage キー（キーごと落とす）。
 BACKUP_PII_DROP_KEYS = ("drone-log:inspector",)
 

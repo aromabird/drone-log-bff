@@ -7,20 +7,22 @@
 使い方::
 
     python3 tools/cleanup_backup_pii.py           # dry-run（既定・ファイルは変更しない）
-    python3 tools/cleanup_backup_pii.py --apply   # 除去して上書き（元ファイルは .bak に退避）
+    python3 tools/cleanup_backup_pii.py --apply   # 除去して上書き
 
-値は出力しない（キー名と件数のみ表示する）。
+``--apply`` でも退避コピー（.bak）は作らない（コピーに PII が残るため）。
+代わりに除去件数と変更前後の sha256 を記録として出力する。
+
+値は出力しない（キー名と件数・ハッシュのみ表示する）。
 保存先は環境変数 ``DRONE_LOG_DATA_DIR``（既定は BFF の ``./data``）。
 """
 
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import os
-import shutil
 import sys
-from datetime import datetime
 from pathlib import Path
 from typing import Any
 
@@ -93,22 +95,20 @@ def main_cli(argv: list[str] | None = None) -> int:
     print(f"PII キーを {total} 件検出: {summary}")
 
     sanitized = main.sanitize_backup_payload(payload)
+    before_sha = hashlib.sha256(raw.encode("utf-8")).hexdigest()
     if not args.apply:
+        print(f"変更前 sha256: {before_sha}")
         print("dry-run のためファイルは変更していません。--apply で除去します。")
         return 0
 
-    stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
-    backup = path.with_name(path.name + f".bak-{stamp}")
-    shutil.copy2(path, backup)
-    os.chmod(backup, 0o600)
-
+    out_text = json.dumps(sanitized, ensure_ascii=False, separators=(",", ":"))
+    after_sha = hashlib.sha256(out_text.encode("utf-8")).hexdigest()
     tmp = path.with_name(path.name + ".tmp")
-    tmp.write_text(
-        json.dumps(sanitized, ensure_ascii=False, separators=(",", ":")), encoding="utf-8"
-    )
+    tmp.write_text(out_text, encoding="utf-8")
     os.chmod(tmp, 0o600)
     tmp.replace(path)
-    print(f"除去しました（元ファイルは退避: {backup.name}）。")
+    print(f"除去しました（退避コピーは作成しません）。")
+    print(f"除去件数: {total} 件 / 変更前 sha256: {before_sha} / 変更後 sha256: {after_sha}")
     return 0
 
 
