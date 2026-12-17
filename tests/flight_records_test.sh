@@ -159,8 +159,10 @@ assert record["status"] == "pre_flight_ready", record
 assert record["flight_id"] == "FLT-0001", record
 assert record["takeoff_time"] == "", record
 assert len(record["inspections"]) == 1, record
+# 段階C: 実施者名（個人名）は BFF に保存しない（送信されても空にする）
+assert record["inspections"][0]["inspector"] == "", record["inspections"][0]
 assert record["created_at"] and record["updated_at"], record
-print("   pre_flight_ready OK:", record["flight_id"])
+print("   pre_flight_ready OK:", record["flight_id"], "/ inspector removed")
 PY
 
 echo "3) POST completed だが飛行後点検なし → 422"

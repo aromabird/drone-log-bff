@@ -234,24 +234,32 @@ curl -sS 'http://127.0.0.1:8000/api/reverse-geocode?lat=35.681236&lng=139.767125
 
 PWA の設定タブ「データの手動同期」が使うバックアップAPIです。
 
+**v0.8.0（段階C: backup PII 整合）**: POST / GET の両方で個人情報を除去します（二層防御）。
+
+- 除去するキー（`BACKUP_PII_KEYS`。PWA の `stripBackupPii_` と同じ）: `name` / `licenseNo` / `contact` / `policyNo` / `inspector`
+  - `drone-log:mock:v1` などの JSON 文字列値はパースして再帰的に除去し、JSON でない値はそのまま残します。
+  - `drone-log:inspector` は値が実施者名そのものなのでキーごと落とします。
 - `POST /api/backup`
-  - リクエストボディの JSON オブジェクトを `data/backup.json` に**そのまま**保存します。
+  - リクエストボディの JSON オブジェクトから個人情報を除去して `data/backup.json` に保存します（送信内容そのままではありません）。
   - 最大 10MB。空ボディ・不正 JSON・配列は `400`、10MB 超は `413`。
   - 成功レスポンス例: `{"ok": true, "bytes": 644, "savedAt": "2026-11-13T22:40:09+09:00"}`
 - `GET /api/backup`
-  - `data/backup.json` を返します。ファイルが無い場合は `{}`。
+  - `data/backup.json` を返します（旧ファイルに個人情報が残っていても返却時に除去）。ファイルが無い場合は `{}`。
   - `Cache-Control: no-store` を付けます。
+- 既存ファイルの掃除（任意・明示実行）: `python3 tools/cleanup_backup_pii.py`（既定 dry-run）で件数のみ確認し、`--apply` で除去（元ファイルは `backup.json.bak-YYYYmmdd-HHMMSS` に退避）。
 
 ```bash
 curl -sS http://127.0.0.1:8000/api/backup
 curl -sS -X POST -H 'Content-Type: application/json' \
   --data-binary '{"drone-log:last-pilot":"PLT-0001"}' \
   http://127.0.0.1:8000/api/backup
+python3 tools/cleanup_backup_pii.py            # dry-run
+python3 tools/cleanup_backup_pii.py --apply    # 除去（承認後）
 ```
 
 - 保存先は環境変数 `DRONE_LOG_DATA_DIR`（既定: `./data`）で変更できます。
 - `data/` は `.gitignore` 対象です。ディレクトリは `0700`、`backup.json` は `0600` で作成します。
-- 操縦者名・技能証明番号・連絡先などの個人情報を含むため、BFF を一般公開しないでください。
+- 旧バージョンで保存されたファイルには個人情報が残り得るため、BFF を一般公開しないでください。
 
 ### `POST /api/flight-records` / `GET /api/flight-records`
 
@@ -295,6 +303,7 @@ PWA は localStorage を正とし、保存時にこのAPIへベストエフォ�
     離着陸時刻・飛行時間・飛行後点検は要求しません（`abort_memo` / `aborted_at` は任意）。
     中止の記録は様式1（飛行日誌）の対象外のため、`POST /api/export-log` へ渡すと `422` になります。
   - `inspections[].items` は **13項目すべて**（`OK` / `NG`）が必要です。不足は `422`。
+  - `inspections[].inspector` は受け付けますが、**BFF には保存しません**（空文字にします。v0.8.0・段階C。PWA も送信しません）。
   - `flight_id` を付けると既存レコードを更新します（存在しないIDは `404`）。完了保存は同じIDで update します。
   - 成功レスポンス: `{"ok": true, "record": {... "flight_id": "FLT-0001", "created_at": "...", "updated_at": "..."}}`
 - `GET /api/flight-records?status=pre_flight_ready&limit=200`
@@ -1078,12 +1087,20 @@ cd drone-log-bff
 ```
 
 1. ファイル無しの `GET` → `{}`
-2. `POST` → `200`、送信した生JSONと保存ファイルが一致
-3. `GET` → `POST` したJSONと一致、`Cache-Control: no-store`
-4. パーミッション（`data/` = 700、`backup.json` = 600）
-5. 不正JSON・配列は `400`、既存バックアップは保持
+2. `POST`（PII 含む）→ `200`、保存ファイルは **PII を除去した内容**（送信した生JSONと一致しない）
+3. `GET` → 保存ファイルと一致、`Cache-Control: no-store`
+4. （3b）旧バックアップ（PII 入りファイル）への `GET` でも PII を返さない
+5. パーミッション（`data/` = 700、`backup.json` = 600）
+6. 不正JSON・配列は `400`、既存バックアップは保持
 
 最後に `ALL BACKUP TESTS PASSED` を表示します。
+
+`sanitize_backup_payload` と `tools/cleanup_backup_pii.py`（dry-run / `--apply` / 値の非表示）は
+オフラインのユニットテストで検証します。
+
+```bash
+.venv/bin/python tests/test_backup_pii.py -v
+```
 
 ### 飛行記録APIのテスト
 
@@ -1096,7 +1113,7 @@ cd drone-log-bff
 ```
 
 1. 空の `GET` → `records: []`
-2. `pre_flight_ready`（離着陸時刻なし）→ `200` / `FLT-0001`
+2. `pre_flight_ready`（離着陸時刻なし）→ `200` / `FLT-0001`（`inspections[].inspector` は保存時に空になる）
 3. `completed` で飛行後点検なし → `422`
 4. 不正な `status` → `422`
 5. 点検項目が12件 → `422`
@@ -1152,7 +1169,8 @@ drone-log-bff/
 ├── assets/
 │   └── airports_jp.json       # 日本の主要空港108件（OurAirports / public domain）
 ├── tools/
-│   └── build_airports_json.py # airports_jp.json の再生成
+│   ├── build_airports_json.py # airports_jp.json の再生成
+│   └── cleanup_backup_pii.py  # 既存 backup.json の個人情報を除去（既定 dry-run）
 ├── data/                      # 実行時に自動作成（.gitignore / 0700）
 │   ├── backup.json            # PWAのlocalStorageバックアップ（0600）
 │   └── flight_records.json    # status付き飛行記録（0600 / 最大5000件）
@@ -1161,8 +1179,9 @@ drone-log-bff/
     ├── invalid_dji.txt         # 解析失敗の検証
     ├── export_sample.json      # export-log のリクエスト例
     ├── smoke_test.sh
-    ├── backup_test.sh          # バックアップAPI（一時データディレクトリ）
+    ├── backup_test.sh          # バックアップAPI（一時データディレクトリ・PII 除去）
     ├── flight_records_test.sh  # /api/flight-records（status・点検13項目）
+    ├── test_backup_pii.py      # sanitize_backup_payload と cleanup_backup_pii.py の単体テスト
     ├── test_legal.py           # DID / 空港判定のオフラインテスト
     ├── test_infrastructure_live.py  # 実 API テスト（DRONE_LOG_LIVE=1）
     └── fixtures/

@@ -53,9 +53,9 @@ with open(sys.argv[1], encoding="utf-8") as fh:
 print("   empty OK")
 PY
 
-echo "2) POST → 200 / 保存ファイルは送信内容と同一"
+echo "2) POST（PII 含む）→ 200 / 保存ファイルは PII を除去した内容になる"
 cat > "$TMP_DIR/payload.json" <<'JSON'
-{"drone-log:mock:v1":"{\"pilots\":[{\"name\":\"テスト\"}]}","drone-log:last-pilot":"PLT-0001"}
+{"drone-log:mock:v1":"{\"pilots\":[{\"pilotId\":\"PLT-0001\",\"name\":\"テスト 太郎\",\"licenseNo\":\"LIC-123\",\"contact\":\"090-0000-0000\"}],\"insurances\":[{\"insuranceId\":\"INSR-0001\",\"company\":\"テスト保険\",\"policyNo\":\"POL-999\"}],\"inspections\":[{\"inspectionId\":\"INS-0001\",\"type\":\"飛行前\",\"inspector\":\"テスト 太郎\"}]}","drone-log:inspector":"テスト 太郎","drone-log:last-pilot":"PLT-0001"}
 JSON
 curl -fsS --max-time 5 -X POST \
   -H "Content-Type: application/json" \
@@ -73,12 +73,31 @@ assert data.get("bytes", 0) > 0, data
 assert data.get("savedAt"), data
 print("   post OK:", data["savedAt"])
 PY
-cmp -s "$TMP_DIR/payload.json" "$TMP_DIR/data/backup.json"
-echo "   raw body identical OK"
+if cmp -s "$TMP_DIR/payload.json" "$TMP_DIR/data/backup.json"; then
+  echo "ERROR: PII が除去されず送信内容のまま保存されました。" >&2
+  exit 1
+fi
+"$PYTHON" - "$TMP_DIR/data/backup.json" <<'PY'
+import json
+import sys
 
-echo "3) GET → POST した JSON と同一"
+with open(sys.argv[1], encoding="utf-8") as fh:
+    saved = json.load(fh)
+assert "drone-log:inspector" not in saved, saved.keys()
+assert saved.get("drone-log:last-pilot") == "PLT-0001", saved
+db = json.loads(saved["drone-log:mock:v1"])
+assert db["pilots"] == [{"pilotId": "PLT-0001"}], db["pilots"]
+assert db["insurances"] == [{"insuranceId": "INSR-0001", "company": "テスト保険"}], db["insurances"]
+assert "inspector" not in db["inspections"][0], db["inspections"][0]
+text = json.dumps(saved, ensure_ascii=False)
+for secret in ("LIC-123", "POL-999", "090-0000-0000", "テスト 太郎"):
+    assert secret not in text, "PII が残っています: " + secret
+print("   PII 除去済みで保存 OK")
+PY
+
+echo "3) GET → 保存ファイル（PII 除去済み）と同一"
 curl -fsS --max-time 5 -D "$TMP_DIR/get.headers" "$BASE_URL/api/backup" -o "$TMP_DIR/get.json"
-"$PYTHON" - "$TMP_DIR/payload.json" "$TMP_DIR/get.json" <<'PY'
+"$PYTHON" - "$TMP_DIR/data/backup.json" "$TMP_DIR/get.json" <<'PY'
 import json
 import sys
 
@@ -94,6 +113,24 @@ if ! grep -qi '^cache-control: no-store' "$TMP_DIR/get.headers"; then
   cat "$TMP_DIR/get.headers" >&2
   exit 1
 fi
+
+echo "3b) 旧バックアップ（PII 入りファイル）→ GET でも PII を返さない"
+cp "$TMP_DIR/payload.json" "$TMP_DIR/data/backup.json"
+chmod 600 "$TMP_DIR/data/backup.json"
+curl -fsS --max-time 5 "$BASE_URL/api/backup" -o "$TMP_DIR/get_legacy.json"
+"$PYTHON" - "$TMP_DIR/get_legacy.json" <<'PY'
+import json
+import sys
+
+with open(sys.argv[1], encoding="utf-8") as fh:
+    data = json.load(fh)
+assert "drone-log:inspector" not in data, data.keys()
+assert data.get("drone-log:last-pilot") == "PLT-0001", data
+text = json.dumps(data, ensure_ascii=False)
+for secret in ("LIC-123", "POL-999", "090-0000-0000", "テスト 太郎"):
+    assert secret not in text, "GET に PII が残っています: " + secret
+print("   legacy GET sanitize OK")
+PY
 
 echo "4) パーミッション（dir 700 / file 600）"
 case "$(uname -s)" in
@@ -136,7 +173,7 @@ if [ "$STATUS" != "400" ]; then
   exit 1
 fi
 curl -fsS --max-time 5 "$BASE_URL/api/backup" -o "$TMP_DIR/get2.json"
-"$PYTHON" - "$TMP_DIR/payload.json" "$TMP_DIR/get2.json" <<'PY'
+"$PYTHON" - "$TMP_DIR/get_legacy.json" "$TMP_DIR/get2.json" <<'PY'
 import json
 import sys
 

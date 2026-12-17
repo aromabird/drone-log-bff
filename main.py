@@ -62,8 +62,8 @@ import legal
 load_dotenv(Path(__file__).resolve().parent / ".env")
 
 SERVICE_NAME = "drone-log-bff"
-# アプリのバージョン（FastAPI の表示・User-Agent と揃える）。PWA は v1.6.0、BFF は 0.7.0。
-APP_VERSION = "0.7.0"
+# アプリのバージョン（FastAPI の表示・User-Agent と揃える）。PWA は v1.8.0、BFF は 0.8.0。
+APP_VERSION = "0.8.0"
 
 # 日本標準時（UTC+9）。日本には夏時間がないため固定オフセットでよい。
 JST = timezone(timedelta(hours=9), name="JST")
@@ -79,8 +79,10 @@ EXCEL_MEDIA_TYPE = (
     "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
 )
 
-# PWA の localStorage バックアップ。data/ は .gitignore 対象で、ファイルには
-# 操縦者名・技能証明番号・連絡先などの個人情報が含まれるため 0600 で保存する。
+# PWA の localStorage バックアップ。data/ は .gitignore 対象で、旧バージョンで
+# 保存されたファイルには操縦者名・技能証明番号・連絡先などの個人情報が残り得る
+# ため 0600 で保存する。0.8.0 以降は POST / GET の両方で個人情報を除去する
+# （既存ファイルの掃除は tools/cleanup_backup_pii.py。既定は dry-run）。
 # テスト時に保存先を切り替えられるよう環境変数で上書きできる。
 DATA_DIR = Path(
     os.getenv(
@@ -92,6 +94,54 @@ BACKUP_PATH = DATA_DIR / "backup.json"
 BACKUP_TMP_PATH = DATA_DIR / "backup.json.tmp"
 MAX_BACKUP_BYTES = 10 * 1024 * 1024
 BACKUP_LOCK = asyncio.Lock()
+
+# 段階C: /api/backup へ保存・返却しない個人情報キー。
+# PWA の BACKUP_PII_KEYS（index.html の DLOG_PURE）と同じキーに保つこと。
+# 氏名・技能証明番号・連絡先・保険証券番号・実施者名。
+BACKUP_PII_KEYS = ("name", "licenseNo", "contact", "policyNo", "inspector")
+# 値そのものが実施者名の localStorage キー（キーごと落とす）。
+BACKUP_PII_DROP_KEYS = ("drone-log:inspector",)
+
+
+def _remove_pii_keys(node: Any) -> Any:
+    """dict / list を再帰的に辿り、``BACKUP_PII_KEYS`` と同じキーを除去する。"""
+
+    if isinstance(node, list):
+        return [_remove_pii_keys(value) for value in node]
+    if isinstance(node, dict):
+        return {
+            key: _remove_pii_keys(value)
+            for key, value in node.items()
+            if key not in BACKUP_PII_KEYS
+        }
+    return node
+
+
+def sanitize_backup_payload(payload: dict[str, Any]) -> dict[str, Any]:
+    """バックアップから個人情報を除去した新しい dict を返す（入力は変更しない）。
+
+    - ``drone-log:inspector`` は値が実施者名そのものなのでキーごと落とす。
+    - ``drone-log:mock:v1`` などの JSON 文字列値はパースして再帰的にキーを除去する。
+    - JSON でない文字列値（``drone-log:last-pilot`` など）はそのまま残す。
+    """
+
+    out: dict[str, Any] = {}
+    for key, value in (payload or {}).items():
+        if key in BACKUP_PII_DROP_KEYS:
+            continue
+        if isinstance(value, str):
+            try:
+                parsed = json.loads(value)
+            except (ValueError, TypeError):
+                out[key] = value
+                continue
+            if isinstance(parsed, (dict, list)):
+                out[key] = json.dumps(
+                    _remove_pii_keys(parsed), ensure_ascii=False, separators=(",", ":")
+                )
+                continue
+        out[key] = value
+    return out
 
 # 飛行記録（status 付き）の保存先。PWA の localStorage と同期するサーバー側の控え。
 # 点検結果を含むため backup.json と同じく 0600 で保存する。
@@ -1991,8 +2041,9 @@ async def health() -> dict[str, str]:
 async def save_backup(request: Request) -> dict[str, Any]:
     """PWA の localStorage バックアップを ``data/backup.json`` に保存する。
 
-    クライアントから受け取った JSON をそのまま（再シリアライズせず）書き込む。
-    個人情報を含むため、ディレクトリは 0700、ファイルは 0600 にする。
+    個人情報（氏名・技能証明番号・連絡先・保険証券番号・実施者名）は保存前に
+    除去する（段階C: backup PII 整合）。除去後の JSON を 0600 で書き込む。
+    ディレクトリは 0700 にする。
     """
     body = await request.body()
     if not body:
@@ -2016,6 +2067,9 @@ async def save_backup(request: Request) -> dict[str, Any]:
             detail="バックアップはJSONオブジェクトで送信してください。",
         )
 
+    sanitized = sanitize_backup_payload(payload)
+    body = json.dumps(sanitized, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+
     try:
         async with BACKUP_LOCK:
             DATA_DIR.mkdir(mode=0o700, parents=True, exist_ok=True)
@@ -2037,13 +2091,17 @@ async def save_backup(request: Request) -> dict[str, Any]:
                 pass
 
     saved_at = datetime.now(JST).isoformat(timespec="seconds")
-    logger.info("backup saved: %s (%d bytes)", BACKUP_PATH, len(body))
+    logger.info("backup saved: %s (%d bytes, PII removed)", BACKUP_PATH, len(body))
     return {"ok": True, "bytes": len(body), "savedAt": saved_at}
 
 
 @app.get("/api/backup")
 async def get_backup() -> JSONResponse:
-    """``data/backup.json`` を返す。ファイルが無い場合は空オブジェクト。"""
+    """``data/backup.json`` を返す。ファイルが無い場合は空オブジェクト。
+
+    旧バージョンのファイルに個人情報が残っていても返却時に除去する
+    （保存ファイル自体の掃除は tools/cleanup_backup_pii.py）。
+    """
     if not BACKUP_PATH.is_file():
         return JSONResponse(content={}, headers={"Cache-Control": "no-store"})
 
@@ -2062,6 +2120,7 @@ async def get_backup() -> JSONResponse:
             status_code=500,
             detail="バックアップの形式が不正です。",
         )
+    data = sanitize_backup_payload(data)
     return JSONResponse(content=data, headers={"Cache-Control": "no-store"})
 
 
@@ -2195,6 +2254,10 @@ async def upsert_flight_record(payload: FlightRecordPayload) -> dict[str, Any]:
                 )
 
         record = payload.model_dump()
+        # 段階C: 実施者名（個人名）は BFF に保存しない（スキーマ互換のため項目だけ残す）。
+        for inspection in record.get("inspections") or []:
+            if isinstance(inspection, dict) and inspection.get("inspector"):
+                inspection["inspector"] = ""
         if existing_index is None:
             if len(records) >= MAX_FLIGHT_RECORDS:
                 raise HTTPException(
