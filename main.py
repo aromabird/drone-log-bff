@@ -62,8 +62,8 @@ import legal
 load_dotenv(Path(__file__).resolve().parent / ".env")
 
 SERVICE_NAME = "drone-log-bff"
-# アプリのバージョン（FastAPI の表示・User-Agent と揃える）。PWA は v1.8.0、BFF は 0.8.0。
-APP_VERSION = "0.8.0"
+# アプリのバージョン（FastAPI の表示・User-Agent と揃える）。PWA は v1.10.0、BFF は 0.9.0。
+APP_VERSION = "0.9.0"
 
 # 日本標準時（UTC+9）。日本には夏時間がないため固定オフセットでよい。
 JST = timezone(timedelta(hours=9), name="JST")
@@ -150,6 +150,9 @@ FLIGHT_RECORDS_TMP_PATH = DATA_DIR / "flight_records.json.tmp"
 FLIGHT_RECORDS_LOCK = asyncio.Lock()
 MAX_FLIGHT_RECORDS = 5000
 MAX_FLIGHT_RECORDS_BYTES = 10 * 1024 * 1024
+# 削除済み flight_id の tombstone 上限（PWA の TOMBSTONE_MAX と揃える）。
+# 超えた分は古いものから落とす。
+MAX_FLIGHT_TOMBSTONES = 5000
 
 # 様式2の日常点検13項目（PWA の ITEM_NAMES と一致させる）。
 INSPECTION_ITEM_NAMES = (
@@ -2127,7 +2130,7 @@ async def get_backup() -> JSONResponse:
 def _empty_flight_records() -> dict[str, Any]:
     """飛行記録ストアの初期構造。"""
 
-    return {"version": 2, "records": []}
+    return {"version": 2, "records": [], "tombstones": []}
 
 
 def _migrate_flight_record(row: dict[str, Any]) -> bool:
@@ -2174,6 +2177,10 @@ def _migrate_flight_store(store: dict[str, Any]) -> bool:
     if int(store.get("version") or 0) < 2:
         store["version"] = 2
         changed = True
+    # v0.9.0: 削除済み flight_id の tombstone を並べる配列（旧ファイルには無い）
+    if not isinstance(store.get("tombstones"), list):
+        store["tombstones"] = []
+        changed = True
     return changed
 
 
@@ -2215,15 +2222,41 @@ def _write_flight_records(data: dict[str, Any]) -> None:
     FLIGHT_RECORDS_TMP_PATH.replace(FLIGHT_RECORDS_PATH)
 
 
-def _next_flight_id(records: list[dict[str, Any]]) -> str:
-    """``FLT-0001`` 形式の連番を採番する。"""
+def _next_flight_id(
+    records: list[dict[str, Any]],
+    tombstones: list[dict[str, Any]] | None = None,
+) -> str:
+    """``FLT-0001`` 形式の連番を採番する。
+
+    v0.9.0: 削除済み（tombstone）の番号も飛ばす。削除直後に同じ
+    flight_id を再利用すると、古い端末が持つ ID と衝突するため。
+    """
 
     max_no = 0
-    for record in records:
+    for record in list(records) + list(tombstones or []):
         found = re.fullmatch(r"FLT-(\d+)", str(record.get("flight_id") or ""))
         if found:
             max_no = max(max_no, int(found.group(1)))
     return f"FLT-{max_no + 1:04d}"
+
+
+def _flight_tombstones(store: dict[str, Any]) -> list[dict[str, Any]]:
+    """ストアの tombstone 配列を返す（壊れていれば空）。"""
+
+    tombstones = store.get("tombstones")
+    if not isinstance(tombstones, list):
+        return []
+    return [item for item in tombstones if isinstance(item, dict)]
+
+
+def _derive_junk_kind(status: str) -> str | None:
+    """status から削除種別を決める。完了（completed）は削除不可で None。"""
+
+    if status == "completed" or not status:
+        return None
+    if status == "cancelled":
+        return "cancelled"
+    return "pre_flight_ready"
 
 
 @app.post("/api/flight-records", summary="飛行記録を保存（upsert）")
@@ -2248,6 +2281,15 @@ async def upsert_flight_record(payload: FlightRecordPayload) -> dict[str, Any]:
                     existing_index = index
                     break
             if existing_index is None:
+                # v0.9.0: 削除済み（tombstone）は古い端末から復活させない
+                if any(
+                    str(item.get("flight_id") or "") == payload.flight_id
+                    for item in _flight_tombstones(store)
+                ):
+                    raise HTTPException(
+                        status_code=410,
+                        detail="削除済みの飛行記録のため更新できません。",
+                    )
                 raise HTTPException(
                     status_code=404,
                     detail="更新対象の飛行記録が見つかりません。",
@@ -2264,7 +2306,7 @@ async def upsert_flight_record(payload: FlightRecordPayload) -> dict[str, Any]:
                     status_code=409,
                     detail="飛行記録の上限（5000件）に達しました。",
                 )
-            record["flight_id"] = _next_flight_id(records)
+            record["flight_id"] = _next_flight_id(records, _flight_tombstones(store))
             record["created_at"] = now
             record["updated_at"] = now
             records.append(record)
@@ -2336,6 +2378,57 @@ async def list_flight_records(
         "notification_status": notification_status or "all",
         "records": records[:limit],
     }
+
+
+@app.delete("/api/flight-records/{flight_id}", summary="飛行記録を削除（ゴミデータ整理）")
+async def delete_flight_record(flight_id: str) -> dict[str, Any]:
+    """未完了の飛行記録（飛行前点検済・中止）を削除する（v0.9.0）。
+
+    PWA の「ゴミデータ整理」から呼ばれる。完了（completed）は削除できない（409）。
+    削除した ``flight_id`` はストアの ``tombstones`` に残し、連番の再利用と
+    古い端末からの再作成（upsert）を防ぐ。対象が無い場合は 404。
+    """
+
+    target = flight_id.strip()
+    now = datetime.now(JST).isoformat(timespec="seconds")
+    async with FLIGHT_RECORDS_LOCK:
+        store = _load_flight_records()
+        records: list[dict[str, Any]] = store["records"]
+        index: int | None = None
+        for i, row in enumerate(records):
+            if row.get("flight_id") == target:
+                index = i
+                break
+        if not target or index is None:
+            raise HTTPException(
+                status_code=404,
+                detail="削除対象の飛行記録が見つかりません。",
+            )
+        record = records[index]
+        kind = _derive_junk_kind(str(record.get("status") or "completed"))
+        if kind is None:
+            raise HTTPException(
+                status_code=409,
+                detail="完了した飛行記録は削除できません。",
+            )
+        records.pop(index)
+        tombstones = _flight_tombstones(store)
+        if not any(str(item.get("flight_id") or "") == target for item in tombstones):
+            tombstones.append({"flight_id": target, "kind": kind, "deleted_at": now})
+        if len(tombstones) > MAX_FLIGHT_TOMBSTONES:
+            tombstones = tombstones[len(tombstones) - MAX_FLIGHT_TOMBSTONES:]
+        store["tombstones"] = tombstones
+        try:
+            _write_flight_records(store)
+        except OSError as exc:
+            logger.exception("failed to save flight records: %s", FLIGHT_RECORDS_PATH)
+            raise HTTPException(
+                status_code=500,
+                detail="飛行記録を削除できませんでした。",
+            ) from exc
+
+    logger.info("flight record deleted: %s kind=%s", target, kind)
+    return {"ok": True, "deleted": target, "kind": kind, "deleted_at": now}
 
 
 def _infra_scan_radius(radius: int) -> int:

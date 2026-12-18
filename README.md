@@ -261,7 +261,7 @@ python3 tools/cleanup_backup_pii.py --apply    # 除去（承認後）
 - `data/` は `.gitignore` 対象です。ディレクトリは `0700`、`backup.json` は `0600` で作成します。
 - 旧バージョンで保存されたファイルには個人情報が残り得るため、BFF を一般公開しないでください。
 
-### `POST /api/flight-records` / `GET /api/flight-records`
+### `POST /api/flight-records` / `GET /api/flight-records` / `DELETE /api/flight-records/{flight_id}`
 
 PWA の飛行記録（`status` と日常点検13項目）を保存・同期するAPIです。
 PWA は localStorage を正とし、保存時にこのAPIへベストエフォートで送信します（オフラインでも記録は失われません）。
@@ -312,9 +312,18 @@ PWA は localStorage を正とし、保存時にこのAPIへベストエフォ�
 - 段階Aの三層フィールド（v0.7.0）: `plan_status` / `log_status` / `notification_status` / `notified_at` / `notification_cancelled_at` /
   `approval_id` / `approval_number` / `application_type` / `manual_type`。いずれも未指定なら `status` から既定値を補完するため、
   **旧ペイロード（v1.5.0 以前）はそのまま受理**します。PII（技能証明番号・保険証券番号）はモデルに無く、送られても保存しません。
+- `DELETE /api/flight-records/{flight_id}`（v0.9.0・ゴミデータ整理）
+  - 未完了の記録（`pre_flight_ready` / `cancelled`）を削除します。PWA の「ゴミデータ整理」から呼ばれます。
+  - **完了（`completed`）は削除できません** → `409`（「完了した飛行記録は削除できません。」）。
+  - 対象が無い → `404`。PWA は `404` を削除済みとして成功扱いします。
+  - 成功レスポンス: `{"ok": true, "deleted": "FLT-0002", "kind": "cancelled", "deleted_at": "..."}`
+    （`kind` は `pre_flight_ready` / `cancelled`。PII は含みません）
+  - 削除した `flight_id` はストアの `tombstones` に `{flight_id, kind, deleted_at}` で記録します（上限 5,000 件・古い方から破棄）。
+    - 同じ `flight_id` での `POST`（upsert）は **`410`**（「削除済みの飛行記録のため更新できません。」）を返し、古い端末からの復活を防ぎます。
+    - 新規採番は `tombstones` の番号も飛ばします（削除直後に `FLT-0002` が再利用されない）。
 - 保存先は `data/flight_records.json`（ディレクトリ `0700` / ファイル `0600`）。
   最大 5,000 件・10MB、`asyncio.Lock` と一時ファイル経由の atomic replace で書き込みます。
-  ストアは `{"version": 2, "records": [...]}` で、`version: 1` の旧ファイルは読み込み時に冪等に移行します。
+  ストアは `{"version": 2, "records": [...], "tombstones": [...]}` で、`version: 1` や `tombstones` が無い旧ファイルは読み込み時に冪等に移行します（`version` は 2 のまま）。
 
 ```bash
 curl -sS "http://127.0.0.1:8000/api/flight-records?status=pre_flight_ready"
@@ -1125,6 +1134,15 @@ cd drone-log-bff
 11. `cancelled` で中止理由なし → `422`
 12. `?status=cancelled` の絞り込み
 13. `export-log` に `cancelled` → `422`（様式1の対象外）
+14. 三層フィールド付き `POST` → `200` / PII は保存しない
+15. 旧ペイロード（三層フィールドなし）→ 既定値を補完して `200`
+16. `?plan_status=ready&notification_status=pending` の絞り込み
+17. ストア `version=2` / 移行は冪等
+18. `DELETE` 未完了（`cancelled` / `pre_flight_ready`）→ `200` / 一覧から消える / `tombstones` に記録
+19. `DELETE` 完了（`completed`）→ `409`
+20. `DELETE` 存在しないID → `404`
+21. 削除済み `flight_id` の `POST`（upsert）→ `410`
+22. 新規 `POST` → `tombstones` の番号を飛ばして `FLT-0005`
 
 最後に「すべての flight-records テストが成功しました。」を表示します。
 

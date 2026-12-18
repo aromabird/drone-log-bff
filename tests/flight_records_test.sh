@@ -439,4 +439,81 @@ for row in store["records"]:
 print("   store version=2 / idempotent OK:", store["version"], first["total"])
 PY
 
+echo "18) DELETE 未完了（cancelled / pre_flight_ready）→ 200 / 一覧から消える"
+curl -fsS --max-time 5 -X DELETE "$BASE_URL/api/flight-records/FLT-0002" -o "$TMP_DIR/del_cancelled.json"
+curl -fsS --max-time 5 -X DELETE "$BASE_URL/api/flight-records/FLT-0004" -o "$TMP_DIR/del_ready.json"
+curl -fsS --max-time 5 "$BASE_URL/api/flight-records" -o "$TMP_DIR/list_after_delete.json"
+"$PYTHON" - "$TMP_DIR/del_cancelled.json" "$TMP_DIR/del_ready.json" "$TMP_DIR/list_after_delete.json" "$TMP_DIR/data/flight_records.json" <<'PY'
+import json
+import sys
+
+cancelled = json.load(open(sys.argv[1], encoding="utf-8"))
+ready = json.load(open(sys.argv[2], encoding="utf-8"))
+listing = json.load(open(sys.argv[3], encoding="utf-8"))
+store = json.load(open(sys.argv[4], encoding="utf-8"))
+assert cancelled["ok"] is True and cancelled["deleted"] == "FLT-0002", cancelled
+assert cancelled["kind"] == "cancelled", cancelled
+assert ready["ok"] is True and ready["deleted"] == "FLT-0004", ready
+assert ready["kind"] == "pre_flight_ready", ready
+assert listing["total"] == 2, listing
+ids = sorted(row["flight_id"] for row in listing["records"])
+assert ids == ["FLT-0001", "FLT-0003"], ids
+tombstones = store.get("tombstones")
+assert isinstance(tombstones, list) and len(tombstones) == 2, tombstones
+by_id = {item["flight_id"]: item for item in tombstones}
+assert set(by_id["FLT-0002"].keys()) == {"flight_id", "kind", "deleted_at"}, by_id
+assert by_id["FLT-0002"]["kind"] == "cancelled", by_id
+assert by_id["FLT-0004"]["kind"] == "pre_flight_ready", by_id
+assert by_id["FLT-0002"]["deleted_at"], by_id
+print("   delete OK:", ids, "/ tombstones=2")
+PY
+
+echo "19) DELETE completed → 409（完了記録は削除不可）"
+STATUS=$(curl -s -o "$TMP_DIR/err_del_completed.json" -w '%{http_code}' --max-time 5 -X DELETE "$BASE_URL/api/flight-records/FLT-0001")
+[ "$STATUS" = "409" ] || { echo "ERROR: expected 409, got $STATUS"; cat "$TMP_DIR/err_del_completed.json"; exit 1; }
+grep -q "完了した飛行記録は削除できません" "$TMP_DIR/err_del_completed.json" || { echo "ERROR: 完了記録のメッセージがありません"; cat "$TMP_DIR/err_del_completed.json"; exit 1; }
+echo "   409 OK"
+
+echo "20) DELETE 存在しない ID → 404"
+STATUS=$(curl -s -o "$TMP_DIR/err_del_missing.json" -w '%{http_code}' --max-time 5 -X DELETE "$BASE_URL/api/flight-records/FLT-9999")
+[ "$STATUS" = "404" ] || { echo "ERROR: expected 404, got $STATUS"; cat "$TMP_DIR/err_del_missing.json"; exit 1; }
+echo "   404 OK"
+
+echo "21) POST 削除済み flight_id（upsert）→ 410（古い端末から復活させない）"
+"$PYTHON" - "$TMP_DIR/preflight.json" "$TMP_DIR/revive.json" <<'PY'
+import json
+import sys
+
+payload = json.load(open(sys.argv[1], encoding="utf-8"))
+payload["flight_id"] = "FLT-0002"
+json.dump(payload, open(sys.argv[2], "w", encoding="utf-8"), ensure_ascii=False)
+PY
+STATUS=$(curl -s -o "$TMP_DIR/err_revive.json" -w '%{http_code}' --max-time 5 -X POST -H 'Content-Type: application/json' --data-binary "@$TMP_DIR/revive.json" "$BASE_URL/api/flight-records")
+[ "$STATUS" = "410" ] || { echo "ERROR: expected 410, got $STATUS"; cat "$TMP_DIR/err_revive.json"; exit 1; }
+grep -q "削除済みの飛行記録" "$TMP_DIR/err_revive.json" || { echo "ERROR: 削除済みのメッセージがありません"; cat "$TMP_DIR/err_revive.json"; exit 1; }
+echo "   410 OK"
+
+echo "22) POST 新規 → tombstone の番号を飛ばして FLT-0005"
+"$PYTHON" - "$TMP_DIR/preflight.json" "$TMP_DIR/new_after_delete.json" <<'PY'
+import json
+import sys
+
+payload = json.load(open(sys.argv[1], encoding="utf-8"))
+payload.pop("flight_id", None)
+json.dump(payload, open(sys.argv[2], "w", encoding="utf-8"), ensure_ascii=False)
+PY
+curl -fsS --max-time 5 -X POST -H 'Content-Type: application/json' --data-binary "@$TMP_DIR/new_after_delete.json" "$BASE_URL/api/flight-records" -o "$TMP_DIR/new_res.json"
+"$PYTHON" - "$TMP_DIR/new_res.json" "$TMP_DIR/data/flight_records.json" <<'PY'
+import json
+import sys
+
+data = json.load(open(sys.argv[1], encoding="utf-8"))
+store = json.load(open(sys.argv[2], encoding="utf-8"))
+record = data["record"]
+assert record["flight_id"] == "FLT-0005", record
+assert store["version"] == 2, store
+assert len(store["records"]) == 3, store
+print("   next id OK:", record["flight_id"])
+PY
+
 echo "すべての flight-records テストが成功しました。"
